@@ -1,0 +1,142 @@
+drift = "0.3"
+id = "flow-window"
+intent = "Verify Euclidean tumbling and sliding window spans across negative and positive timestamps, monotonic multi-source WatermarkTracker with idle transitions and strict regression rejection, session window merging, explicit LatePolicy modes with allowed_lateness late firings, deterministic ManualClock processing-time mode, and fail-closed validation in flow.window."
+
+[use]
+profile = "flow-api@1"
+
+[scope]
+surface = "flow.window"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["window/*.v"]
+
+[cases.tumbling-span-positive-and-negative-euclidean]
+at = ["unit"]
+writes = []
+when.operation = "tumbling_euclidean"
+when.int_input = 1000
+when.samples = [-1, 0, 999, 1000]
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.items = [-1000, 0, 0, 1000]
+
+[cases.sliding-spans-coverage-count-and-bounds]
+at = ["unit"]
+writes = []
+when.operation = "sliding_coverage"
+when.int_input = 1000
+when.int_arg = 250
+when.int_extra = 500
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.bool_output = true
+then.items = [-250, 0, 250, 500]
+
+[cases.watermark-multi-source-min-and-monotonic]
+at = ["unit"]
+writes = []
+when.operation = "watermark_multi_source"
+when.int_arg = 100
+then.ok = true
+then.error_code = ""
+then.int_output = 700
+then.int_secondary = 700
+then.int_tertiary = 900
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.watermark-strict-regression-rejected]
+at = ["unit"]
+writes = []
+when.operation = "watermark_strict_regress"
+when.int_input = 1000
+when.int_arg = 950
+when.int_extra = 100
+then.ok = false
+then.error_code = "50105"
+then.category = "conflict"
+then.int_output = 900
+
+[cases.tumbling-window-emit-and-purge-on-watermark]
+at = ["unit"]
+writes = []
+when.operation = "tumbling_emit_purge"
+when.int_input = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 15
+then.int_tertiary = 1
+then.text_output = "0:10000000000"
+
+[cases.session-window-merges-bridging-out-of-order-events]
+at = ["unit"]
+writes = []
+when.operation = "session_bridge_merge"
+when.int_input = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.int_tertiary = 3
+then.bool_output = true
+then.text_output = "0:12000000000"
+
+[cases.late-policy-drop-and-side-output-and-fail]
+at = ["unit"]
+writes = []
+when.operation = "late_policy_all_three"
+when.int_input = 10
+then.ok = false
+then.error_code = "50106"
+then.category = "conflict"
+then.int_output = 1
+then.int_secondary = 1
+then.bool_output = true
+
+[cases.allowed-lateness-late-firing-and-purge]
+at = ["unit"]
+writes = []
+when.operation = "allowed_lateness_firing"
+when.int_input = 10
+when.int_arg = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 20
+then.int_tertiary = 0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.processing-time-manual-clock-deterministic]
+at = ["unit"]
+writes = []
+when.operation = "processing_time_manual_clock"
+when.int_input = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 50104
+then.int_secondary = 2
+then.text_output = "0:10000000000"
+
+[cases.window-unset-policy-and-zero-value-rejected]
+at = ["unit"]
+writes = []
+when.operation = "window_unset_zero"
+then.ok = false
+then.error_code = "50101"
+then.category = "invalid_input"
+then.int_output = 50102
+then.int_secondary = 50101
+
+[approval]
+behavior_ref = "dr2b:805053f35b1d"
+assurance_ref = "dr2a:062d111d0ef6"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T15:35:09Z

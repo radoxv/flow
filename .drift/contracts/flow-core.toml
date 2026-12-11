@@ -1,0 +1,151 @@
+drift = "0.3"
+id = "flow-core"
+intent = "Verify bounded Channel FIFO order, exact conservation accounting, all four BackpressurePolicy modes including drop_oldest eviction handoff, cooperative context cancellation, fused operator batch pipelines, and storage.journal-backed CheckpointStore monotonicity, compaction, and fail-closed corruption/mismatch detection in flow."
+
+[use]
+profile = "flow-api@1"
+
+[scope]
+surface = "flow"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["*.v"]
+
+[cases.channel-fifo-and-conservation]
+at = ["unit"]
+writes = []
+when.operation = "channel_fifo_conservation"
+when.int_limit = 4
+when.samples = [10, 20, 30]
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 3
+then.int_tertiary = 3
+then.bool_output = true
+then.items = [10, 20, 30]
+
+[cases.channel-fail-fast-full-atomic]
+at = ["unit"]
+writes = []
+when.operation = "channel_fail_fast"
+when.int_limit = 2
+when.samples = [1, 2, 3]
+then.ok = false
+then.error_code = "50004"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.int_secondary = 1
+then.int_tertiary = 3
+then.items = [1, 2]
+
+[cases.channel-drop-newest-accounting]
+at = ["unit"]
+writes = []
+when.operation = "channel_drop_newest"
+when.int_limit = 2
+when.samples = [1, 2, 3, 4]
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 2
+then.int_tertiary = 4
+then.items = [1, 2]
+
+[cases.channel-drop-oldest-eviction-handoff]
+at = ["unit"]
+writes = []
+when.operation = "channel_drop_oldest"
+when.int_limit = 2
+when.samples = [1, 2, 3, 4]
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.int_secondary = 2
+then.bool_output = true
+then.text_output = "1,2"
+then.items = [3, 4]
+
+[cases.channel-block-canceled-context-and-closed]
+at = ["unit"]
+writes = []
+when.operation = "channel_block_cancel_close"
+when.int_limit = 1
+then.ok = false
+then.error_code = "50005"
+then.category = "canceled"
+then.int_output = 1
+then.int_secondary = 50003
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.channel-unset-policy-and-zero-value-rejected]
+at = ["unit"]
+writes = []
+when.operation = "channel_unset_zero"
+then.ok = false
+then.error_code = "50001"
+then.category = "invalid_input"
+then.int_output = 50002
+
+[cases.pipeline-fused-filter-map-and-batch-flush]
+at = ["unit"]
+writes = []
+when.operation = "pipeline_fused_batch"
+when.int_limit = 2
+when.samples = [1, 2, 3, 4, 5]
+then.ok = true
+then.error_code = ""
+then.int_output = 5
+then.int_secondary = 3
+then.int_tertiary = 2
+then.bool_output = true
+then.items = [4, 8]
+
+[cases.checkpoint-save-restore-and-monotonic-conflict]
+at = ["unit"]
+writes = []
+when.operation = "checkpoint_save_monotonic"
+when.text_arg = "pipe-a"
+then.ok = false
+then.error_code = "50012"
+then.category = "conflict"
+then.int_output = 2
+then.int_secondary = 25
+then.bool_output = false
+then.bool_secondary = true
+then.text_output = "s2"
+
+[cases.checkpoint-corrupt-and-pipeline-mismatch-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "checkpoint_corrupt_mismatch"
+when.text_arg = "pipe-a"
+when.text_extra = "pipe-b"
+when.int_arg = 50
+then.ok = false
+then.error_code = "50010"
+then.category = "corrupt"
+then.int_output = 50012
+
+[cases.checkpoint-compact-and-reopen-preserves-latest]
+at = ["unit"]
+writes = []
+when.operation = "checkpoint_compact_reopen"
+when.text_arg = "pipe-c"
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 30
+then.int_tertiary = 4
+then.bool_output = true
+then.text_output = "s3"
+
+[approval]
+behavior_ref = "dr2b:455a62e94b6e"
+assurance_ref = "dr2a:9e3a1f8cc74e"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T15:35:09Z

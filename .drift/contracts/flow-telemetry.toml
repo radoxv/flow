@@ -1,0 +1,136 @@
+drift = "0.3"
+id = "flow-telemetry"
+intent = "Verify dimensional Sample validation and unit conversion, columnar SampleBatch normalization and QualityPolicy filtering, zero-boxing SensorRef reads with context cancellation, storage.journal-backed TelemetrySpool LossPolicy modes, acked compaction, and corruption fail-closed recovery, and unit-normalized TelemetryWindow aggregation in flow.telemetry."
+
+[use]
+profile = "flow-api@1"
+
+[scope]
+surface = "flow.telemetry"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["telemetry/*.v"]
+
+[cases.sample-validate-and-unit-conversion]
+at = ["unit"]
+writes = []
+when.operation = "sample_validate_convert"
+when.int_input = 25
+then.ok = true
+then.error_code = ""
+then.int_output = 29815
+then.int_secondary = 50205
+then.int_tertiary = 50204
+
+[cases.sample-batch-soa-unit-normalization-and-quality]
+at = ["unit"]
+writes = []
+when.operation = "sample_batch_norm_quality"
+when.int_limit = 4
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.items = [20, 30]
+
+[cases.sample-batch-dimension-mismatch-and-full-atomic]
+at = ["unit"]
+writes = []
+when.operation = "sample_batch_dim_full"
+when.int_limit = 1
+then.ok = false
+then.error_code = "50206"
+then.category = "limit_exceeded"
+then.int_output = 50205
+then.int_secondary = 1
+
+[cases.sensor-ref-read-and-canceled-context]
+at = ["unit"]
+writes = []
+when.operation = "sensor_ref_cancel"
+when.int_limit = 3
+then.ok = false
+then.error_code = "50208"
+then.category = "canceled"
+then.int_output = 2
+then.bool_output = true
+
+[cases.spool-fail-fast-full-atomic]
+at = ["unit"]
+writes = []
+when.operation = "spool_fail_fast"
+when.int_limit = 2
+then.ok = false
+then.error_code = "50206"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.int_secondary = 1
+
+[cases.spool-drop-newest-loss-accounting]
+at = ["unit"]
+writes = []
+when.operation = "spool_drop_newest"
+when.int_limit = 2
+when.samples = [101, 102, 103, 104]
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 2
+then.items = [101, 102]
+
+[cases.spool-drop-oldest-bounded-ring-and-reopen]
+at = ["unit"]
+writes = []
+when.operation = "spool_drop_oldest_reopen"
+when.int_limit = 2
+when.samples = [101, 102, 103, 104]
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 2
+then.bool_output = true
+then.items = [103, 104]
+
+[cases.spool-ack-compact-and-corrupt-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "spool_ack_compact_corrupt"
+when.int_arg = 50
+when.samples = [11, 12, 13]
+then.ok = false
+then.error_code = "50211"
+then.category = "corrupt"
+then.int_output = 2
+then.bool_output = true
+then.items = [13]
+
+[cases.telemetry-window-mixed-unit-aggregation-and-late]
+at = ["unit"]
+writes = []
+when.operation = "telemetry_window_mixed_late"
+when.int_input = 10
+then.ok = false
+then.error_code = "50214"
+then.category = "conflict"
+then.int_output = 2
+then.int_secondary = 25
+then.int_tertiary = 1
+then.bool_output = true
+
+[cases.telemetry-unset-policy-and-zero-value-rejected]
+at = ["unit"]
+writes = []
+when.operation = "telemetry_unset_zero"
+then.ok = false
+then.error_code = "50201"
+then.category = "invalid_input"
+then.int_output = 50202
+
+[approval]
+behavior_ref = "dr2b:2400122bf76f"
+assurance_ref = "dr2a:7c7b3f32f982"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T15:35:09Z
