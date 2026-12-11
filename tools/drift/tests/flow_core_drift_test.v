@@ -359,14 +359,19 @@ fn run_flow_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 		}
 		'checkpoint_save_monotonic' {
 			pid := ctx.when_str(case_id, 'text_arg')!
-			fpath := '.build/drift_ckpt_monotonic.jrnl'
-			if os.exists(fpath) {
-				os.rm(fpath) or { errors.destroy_error(err) }
-			}
+			tmp_dir := os.temp_dir()
+			fpath := tmp_dir + '/flow_drift_ckpt_monotonic.jrnl'
 			defer {
 				if os.exists(fpath) {
 					os.rm(fpath) or { errors.destroy_error(err) }
 				}
+				unsafe {
+					tmp_dir.free()
+					fpath.free()
+				}
+			}
+			if os.exists(fpath) {
+				os.rm(fpath) or { errors.destroy_error(err) }
 			}
 			mut st := flow.open_checkpoint_store_file(fpath, flow.CheckpointStoreConfig{
 				pipeline_id:     pid

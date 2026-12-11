@@ -710,7 +710,14 @@ fn test_checkpoint_store_headroom_delivery_compact_file_reopen() ! {
 	exact.destroy()
 
 	// run_checkpointed_batch under .at_most_once forces sync() BEFORE sink.write
-	fpath := '.build/test_ckpt_at_most_once.jrnl'
+	tmp_dir := os.temp_dir()
+	fpath := tmp_dir + '/flow_test_ckpt_at_most_once.jrnl'
+	defer {
+		unsafe {
+			tmp_dir.free()
+			fpath.free()
+		}
+	}
 	if os.exists(fpath) {
 		os.rm(fpath) or { errors.destroy_error(err) }
 	}
@@ -1210,14 +1217,19 @@ fn test_sync_failure_fences_checkpoint_store() ! {
 	defer {
 		bg.destroy()
 	}
-	fpath := '.build/test_sync_fence.jrnl'
-	if os.exists(fpath) {
-		os.rm(fpath) or { errors.destroy_error(err) }
-	}
+	tmp_dir := os.temp_dir()
+	fpath := tmp_dir + '/flow_test_sync_fence.jrnl'
 	defer {
 		if os.exists(fpath) {
 			os.rm(fpath) or { errors.destroy_error(err) }
 		}
+		unsafe {
+			tmp_dir.free()
+			fpath.free()
+		}
+	}
+	if os.exists(fpath) {
+		os.rm(fpath) or { errors.destroy_error(err) }
 	}
 	mut store := open_checkpoint_store_file(fpath, CheckpointStoreConfig{
 		pipeline_id:     'fence'
