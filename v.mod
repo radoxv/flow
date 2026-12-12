@@ -1,7 +1,7 @@
 Module {
 	name: 'flow'
 	description: 'Explicit-lifetime V streaming and telemetry library: bounded backpressure channels and batches, zero-boxing pull/push pipelines with storage.journal checkpointing, tumbling/sliding/session windows with monotonic watermarks and late-data policies, and unit-checked industrial telemetry with offline spooling'
-	version: '0.1.0'
+	version: '0.1.1'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/flow'

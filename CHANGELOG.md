@@ -4,6 +4,11 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.1.1
+
+- Preserve caller writer errors from `TelemetrySpool.export_to` unchanged,
+  even when their codes collide with journal errors.
+
 ## 0.1.0 — 2026-12-11
 
 Initial open-source release under the MIT License.

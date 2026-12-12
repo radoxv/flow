@@ -113,6 +113,10 @@
 | `err_cursor_invalidated` | `50216` | `.conflict` | `SpoolCursor` invalidated by spool compaction (`compact_acked` or `.drop_oldest`) |
 | `err_watermark_regression` | `50217` | `.conflict` | `TelemetryWindow.advance_watermark` called with regressive watermark |
 
+`TelemetrySpool.export_to` returns writer errors unchanged, even if a writer
+error code matches a journal error code. Cancellation detected by the spool or
+journal still returns `err_canceled` (`.canceled`).
+
 ## 4. Public API Surface
 
 ```v
