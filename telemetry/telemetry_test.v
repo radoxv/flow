@@ -338,6 +338,65 @@ fn mem_spool_write(user_data voidptr, data []u8) !int {
 	return data.len
 }
 
+fn spool_write_code_collision(_ voidptr, _ []u8) !int {
+	return errors.new_literal(40108, .invalid_input, 'writer buffer too small')
+}
+
+fn spool_write_then_cancel(user_data voidptr, _ []u8) !int {
+	mut cancel := unsafe { &bctx.Cancel(user_data) }
+	cancel.cancel()
+	// Report a partial write so the next journal iteration checks the context.
+	return 1
+}
+
+fn test_spool_export_preserves_writer_error_and_maps_journal_cancellation() {
+	mut sp := open_spool_memory(SpoolConfig{
+		max_samples:     2
+		max_total_bytes: min_spool_bytes(2)!
+		canonical_unit:  units.unit_celsius()
+		quality_policy:  .good_only
+		loss_policy:     .fail_fast
+		durability:      .memory_only
+		recovery:        .strict_fail
+	})!
+	defer {
+		sp.destroy()
+	}
+	_ = sp.append(make_sample(1, 0, 1, 10, 25.0, units.unit_celsius(), .good))!
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	bad_writer := byteio.new_writer_ref(spool_write_code_collision, unsafe { nil })!
+	if _ := sp.export_to(&ctx, bad_writer) {
+		assert false
+	} else {
+		code := err.code()
+		category := errors.category_of(err)
+		message_matches := err.msg() == 'writer buffer too small'
+		errors.destroy_error(err)
+		assert code == 40108
+		assert category == .invalid_input
+		assert message_matches
+	}
+
+	mut cctx, mut cancel := bctx.with_cancel_bounded(mut ctx, 8, 8)!
+	defer {
+		cancel.close()
+		cctx.destroy()
+	}
+	cancel_writer := byteio.new_writer_ref(spool_write_then_cancel, voidptr(&cancel))!
+	if _ := sp.export_to(&cctx, cancel_writer) {
+		assert false
+	} else {
+		code := err.code()
+		category := errors.category_of(err)
+		errors.destroy_error(err)
+		assert code == err_canceled
+		assert category == .canceled
+	}
+}
+
 fn test_spool_headroom_loss_policies_ack_compact_reopen_and_corrupt() {
 	min2 := min_spool_bytes(2)!
 	assert min2 == 408 + 2 * 116

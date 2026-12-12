@@ -85,7 +85,7 @@ Stored as payload bytes inside `storage.journal` (`JRHD`/`JRNL` CRC32C frames):
 ## 4. Public API Surface
 
 ```v
-pub const version = '0.1.0'
+pub const version = '0.1.1'
 pub const checkpoint_magic = [u8(`F`), `C`, `K`, `P`]!
 pub const checkpoint_format_version = u16(1)
 pub const checkpoint_header_bytes = 38

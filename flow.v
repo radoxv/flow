@@ -15,7 +15,7 @@ fn init() {
 }
 
 // version is the current library release version matching v.mod.
-pub const version = '0.1.0'
+pub const version = '0.1.1'
 pub const checkpoint_magic = [u8(`F`), `C`, `K`, `P`]!
 pub const checkpoint_format_version = u16(1)
 pub const checkpoint_header_bytes = 38
