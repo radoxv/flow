@@ -85,7 +85,7 @@ Stored as payload bytes inside `storage.journal` (`JRHD`/`JRNL` CRC32C frames):
 ## 4. Public API Surface
 
 ```v
-pub const version = '0.1.1'
+pub const version = '0.1.2'
 pub const checkpoint_magic = [u8(`F`), `C`, `K`, `P`]!
 pub const checkpoint_format_version = u16(1)
 pub const checkpoint_header_bytes = 38
@@ -303,3 +303,6 @@ pub fn (mut s CheckpointStore) destroy()
 
 pub fn run_checkpointed_batch[T](mut ctx bctx.Context, mut batch Batch[T], sink BatchSinkRef[T], mut store CheckpointStore, epoch u64, next_offset u64, watermark_ns i64, has_watermark bool, state []u8) !CheckpointMeta
 ```
+
+`CheckpointStore.export_to` returns caller writer errors unchanged and maps
+context cancellation to `flow.err_canceled`.

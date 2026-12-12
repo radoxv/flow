@@ -748,11 +748,42 @@ pub fn (s &CheckpointStore) copy_raw_bytes_into(mut dst []u8) !int {
 	return s.j.copy_raw_bytes_into(mut dst) or { return map_journal_error(err) }
 }
 
+struct ExportWriterGuard {
+	inner byteio.WriterRef
+mut:
+	failed bool
+}
+
+fn guarded_export_write(user_data voidptr, src []u8) !int {
+	mut guard := unsafe { &ExportWriterGuard(user_data) }
+	return guard.inner.write(src) or {
+		guard.failed = true
+		return err
+	}
+}
+
 // export_to streams valid journal bytes to writer while honoring context cancellation.
+// Writer errors are returned unchanged.
 pub fn (mut s CheckpointStore) export_to(ctx &bctx.Context, writer byteio.WriterRef) !u64 {
 	s.check_ready()!
 	check_ctx_ready(ctx)!
-	return s.j.export_to(ctx, writer) or { return map_journal_error(err) }
+	mut guard := ExportWriterGuard{
+		inner: writer
+	}
+	// Borrow the guard via a mutable parameter to keep it on the stack in V.
+	written := s.export_with_guard(ctx, mut guard)!
+	return written
+}
+
+fn (mut s CheckpointStore) export_with_guard(ctx &bctx.Context, mut guard ExportWriterGuard) !u64 {
+	// Journal export invokes its writer synchronously and never retains user_data.
+	guarded_writer := byteio.new_writer_ref(guarded_export_write, voidptr(&guard))!
+	return s.j.export_to(ctx, guarded_writer) or {
+		if guard.failed {
+			return err
+		}
+		return map_journal_error(err)
+	}
 }
 
 // last_epoch returns the latest persisted checkpoint epoch (0 if empty).

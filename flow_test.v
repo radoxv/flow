@@ -791,6 +791,63 @@ fn test_checkpoint_store_headroom_delivery_compact_file_reopen() ! {
 	}
 }
 
+fn checkpoint_write_code_collision(_ voidptr, _ []u8) !int {
+	return errors.new_literal(40108, .invalid_input, 'writer buffer too small')
+}
+
+fn checkpoint_write_then_cancel(user_data voidptr, _ []u8) !int {
+	mut cancel := unsafe { &bctx.Cancel(user_data) }
+	cancel.cancel()
+	// A partial write makes journal export recheck the context.
+	return 1
+}
+
+fn test_checkpoint_export_preserves_writer_error_and_maps_journal_cancellation() ! {
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut store := open_checkpoint_store_memory(CheckpointStoreConfig{
+		pipeline_id:     'export'
+		delivery:        .at_least_once
+		durability:      .memory_only
+		recovery:        .strict_fail
+		max_state_bytes: 16
+		max_total_bytes: 4096
+	})!
+	defer {
+		store.destroy()
+	}
+	bad_writer := byteio.new_writer_ref(checkpoint_write_code_collision, unsafe { nil })!
+	if _ := store.export_to(&ctx, bad_writer) {
+		assert false
+	} else {
+		code := err.code()
+		category := errors.category_of(err)
+		message_matches := err.msg() == 'writer buffer too small'
+		errors.destroy_error(err)
+		assert code == 40108
+		assert category == .invalid_input
+		assert message_matches
+	}
+
+	mut canceled_ctx, mut cancel := bctx.with_cancel_bounded(mut ctx, 8, 8)!
+	defer {
+		cancel.close()
+		canceled_ctx.destroy()
+	}
+	cancel_writer := byteio.new_writer_ref(checkpoint_write_then_cancel, voidptr(&cancel))!
+	if _ := store.export_to(&canceled_ctx, cancel_writer) {
+		assert false
+	} else {
+		code := err.code()
+		category := errors.category_of(err)
+		errors.destroy_error(err)
+		assert code == err_canceled
+		assert category == .canceled
+	}
+}
+
 fn test_interrupted_compact_recovery() ! {
 	mut bg := bctx.background()
 	defer {
