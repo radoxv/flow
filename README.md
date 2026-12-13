@@ -1,55 +1,21 @@
 # flow
 
-[![CI](https://github.com/radoxv/flow/actions/workflows/ci.yml/badge.svg)](https://github.com/radoxv/flow/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
+[![CI](https://img.shields.io/github/actions/workflow/status/radoxv/flow/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/radoxv/flow/actions/workflows/ci.yml)
+![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5D87BF?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-455A64?style=flat-square)](LICENSE)
+[![Sponsor](https://img.shields.io/badge/sponsor-rad--ox-EA4AAA?style=flat-square&logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
-Explicit-lifetime stream processing, event-time windowing, and industrial
-telemetry primitives for **V**: bounded concurrent backpressure channels,
-bounded batches, zero-boxing pull/push operator pipelines, `storage.journal`
-checkpointing, tumbling/sliding/session windows with monotonic watermarks and
-late-data policies, and dimension-checked telemetry series with offline
-spooling.
+Stream processing, event-time windows, and telemetry spooling for V: bounded
+backpressure channels, batch pipelines, journaled checkpoints, tumbling/sliding/session
+windows with watermarks, and unit-checked sensor telemetry.
 
-- **Processing strictly separated from transport:** `flow`, `flow.window`, and
-  `flow.telemetry` implement pure dataflow, windowing, checkpointing, and
-  offline spooling with zero network stack dependencies. Protocol drivers
-  (OPC UA, MQTT, Modbus, gRPC, HTTP) plug in through zero-boxing callback
-  handles (`SourceRef`, `BatchSinkRef`, `SensorRef`) from external transport
-  packages.
-- **Explicit lifecycle (`-gc none` & default GC):** owning containers
-  (`Channel[T]`, `Batch[T]`, `CheckpointStore`, `Checkpoint`,
-  `WatermarkTracker`, `WindowEngine`, `WindowBatch`, `LateEventBatch`,
-  `SampleBatch`, `TelemetrySpool`, `SpoolCursor`, `TelemetryWindow`,
-  `TelemetryWindowBatch`) release heap and OS descriptors idempotently via
-  `close()` / `destroy()`. Evicted items under `.drop_oldest` are returned in
-  `SendResult[T]` so callers never leak owned values.
-- **Mechanism separated from policy:** `BackpressurePolicy` (`.block`,
-  `.drop_newest`, `.drop_oldest`, `.fail_fast`), `DeliveryMode`
-  (`.at_most_once`, `.at_least_once`), `ClockDomain` (`.event_time`,
-  `.processing_time`), `LatePolicy` (`.drop`, `.side_output`, `.fail`),
-  `QualityPolicy`, `LossPolicy`, capacities, and durability modes are always
-  supplied explicitly. Zero values and `.unset` enums fail closed.
-- **Honest delivery, durability & timing claims:** checkpoints and offline
-  spools persist through `storage.journal` (CRC32C framed). `flow` supports
-  explicit `.at_most_once` and `.at_least_once` checkpoint ordering and **never
-  promises end-to-end "exactly-once" delivery** without external transactional
-  sink coordination or idempotent sink deduplication. Telemetry acquisition
-  makes **no hard real-time or functional-safety guarantees**.
-- **Minimal acyclic DAG:** direct runtime dependencies are exclusively
-  [`radoxv/base`](https://github.com/radoxv/base),
-  [`radoxv/memory`](https://github.com/radoxv/memory),
-  [`radoxv/kernels`](https://github.com/radoxv/kernels),
-  [`radoxv/collections`](https://github.com/radoxv/collections),
-  [`radoxv/tasks`](https://github.com/radoxv/tasks), and
-  [`radoxv/storage`](https://github.com/radoxv/storage) — with exact pinned
-  tags (including `storage`'s transitive dependency) in
-  [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+- **Transport-free:** no networking stack inside `flow`; protocol drivers (MQTT, OPC UA, HTTP, gRPC) plug in through `SourceRef`, `BatchSinkRef`, and `SensorRef`.
+- **Safe eviction under `-gc none`:** `close()`/`destroy()` clean up idempotently, and `.drop_oldest` returns the evicted value in `SendResult[T]` so callers can free it.
+- **Explicit policies:** backpressure, delivery mode, clock domain, late-data handling, and durability tiers are always passed in; `.unset` values fail closed.
 
 ## Installation
 
-Add `flow` and its runtime dependencies to your `v.mod`:
+Add `flow` and its direct dependencies to your `v.mod` (exact tested refs including transitive `codec` live in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
 ```v
 Module {
@@ -69,9 +35,8 @@ Module {
 
 ## Quick Start
 
-Push typed telemetry samples through a bounded backpressure channel, aggregate
-in a 10-second tumbling event-time window with explicit watermark advancement,
-and persist an at-least-once checkpoint under `-gc none`.
+Send temperature samples through a bounded channel and aggregate them in a
+10-second tumbling event-time window:
 
 ```v
 module main
@@ -99,12 +64,10 @@ fn run() ! {
 	ts1 := clock.new_timestamp(105, 0, 0, .utc_z, 0, .manual)!
 	wm := clock.new_timestamp(110, 0, 0, .utc_z, 0, .manual)!
 
-	s0 := telemetry.new_sample(1, 0, 1, ts0, units.new_quantity(20.0, units.unit_celsius())!,
-		.good)!
-	s1 := telemetry.new_sample(1, 0, 2, ts1, units.new_quantity(298.15, units.unit_kelvin())!,
-		.good)!
-	_ = ch.send(mut ctx, s0)!
-	_ = ch.send(mut ctx, s1)!
+	_ = ch.send(mut ctx, telemetry.new_sample(1, 0, 1, ts0, units.new_quantity(20.0,
+		units.unit_celsius())!, .good)!)!
+	_ = ch.send(mut ctx, telemetry.new_sample(1, 0, 2, ts1, units.new_quantity(298.15,
+		units.unit_kelvin())!, .good)!)!
 	ch.close()
 
 	mut tw := telemetry.new_telemetry_window(telemetry.TelemetryWindowConfig{
@@ -125,38 +88,6 @@ fn run() ! {
 		tw.destroy()
 	}
 
-	ingest_channel(mut ctx, mut ch, mut tw)!
-
-	mut emitted := tw.advance_watermark(wm)!
-	defer {
-		emitted.destroy()
-	}
-	assert emitted.len() == 1
-	res := emitted.at(0)!
-	assert res.stats.count() == 2
-	avg := res.stats.mean()!
-	assert avg > 22.4 && avg < 22.6
-
-	mut store := flow.open_checkpoint_store_memory(flow.CheckpointStoreConfig{
-		pipeline_id:     'temp-pipe'
-		delivery:        .at_least_once
-		durability:      .memory_only
-		recovery:        .strict_fail
-		max_state_bytes: 256
-		max_total_bytes: 8192
-	})!
-	defer {
-		store.destroy()
-	}
-	state := [u8(`o`), `k`]
-	defer {
-		unsafe { state.free() }
-	}
-	meta := store.save(&ctx, 1, 2, 110_000_000_000, true, state)!
-	assert meta.epoch == 1 && meta.source_offset == 2
-}
-
-fn ingest_channel(mut ctx bctx.Context, mut ch flow.Channel[telemetry.Sample], mut tw telemetry.TelemetryWindow) ! {
 	for {
 		sample, ok := ch.recv(mut ctx)!
 		if !ok {
@@ -164,6 +95,13 @@ fn ingest_channel(mut ctx bctx.Context, mut ch flow.Channel[telemetry.Sample], m
 		}
 		_ = tw.accept_sample(sample)!
 	}
+
+	mut emitted := tw.advance_watermark(wm)!
+	defer {
+		emitted.destroy()
+	}
+	res := emitted.at(0)!
+	assert res.stats.count() == 2 && res.stats.mean()! > 22.4 && res.stats.mean()! < 22.6
 }
 
 fn main() {
@@ -175,66 +113,53 @@ fn main() {
 }
 ```
 
-See the [example entrypoint](examples/basic/main.v) covering all 3 modules
-(`flow`, `flow.window`, and `flow.telemetry`).
+See [`examples/basic/main.v`](examples/basic/main.v) for checkpointing and
+offline telemetry spooling (verified leak-free under `-gc none` with `make lsan`).
 
 ## Modules
 
-| Module | Import | V6 Surface | Use it for |
-| --- | --- | --- | --- |
-| [Flow](docs/modules/flow.md) | `import flow` | `flow` | Bounded `Channel[T]` with explicit `BackpressurePolicy`, `Batch[T]`, zero-boxing pull/push pipelines (`SourceRef`, `StageRef`, `BatchSinkRef`), and `storage.journal`-backed `CheckpointStore` |
-| [Window](docs/modules/window.md) | `import flow.window` | `flow.window` | Tumbling, sliding, and session `WindowEngine`, monotonic multi-source `WatermarkTracker`, explicit `ClockDomain` and `LatePolicy`, and associative `StatsAggregate`/`IntAggregate` monoids |
-| [Telemetry](docs/modules/telemetry.md) | `import flow.telemetry` | `telemetry` | Dimension-checked `Sample` (`base.clock.Timestamp` + `kernels.units.Quantity` + `SampleQuality`), columnar `SampleBatch`, zero-boxing `SensorRef`, offline `TelemetrySpool` (`storage.journal` + `LossPolicy`), and `TelemetryWindow` |
+| Module | Import | Summary |
+| :--- | :--- | :--- |
+| [Flow](docs/modules/flow.md) | `import flow` | Bounded `Channel[T]`, `Batch[T]`, pull/push pipelines (`SourceRef`, `StageRef`, `BatchSinkRef`), `storage.journal` `CheckpointStore` |
+| [Window](docs/modules/window.md) | `import flow.window` | Tumbling/sliding/session `WindowEngine`, `WatermarkTracker`, `ClockDomain`, `LatePolicy`, `StatsAggregate`/`IntAggregate` |
+| [Telemetry](docs/modules/telemetry.md) | `import flow.telemetry` | Unit-checked `Sample`, columnar `SampleBatch`, `SensorRef`, offline `TelemetrySpool`, `TelemetryWindow` |
 
-## Honest Delivery, Durability & Timing Semantics
+## Scope & Limits
 
-- **No end-to-end "exactly-once" promise:** `CheckpointStore` enforces explicit
-  `DeliveryMode.at_most_once` (in `run_checkpointed_batch`, checkpoint is saved
-  and `sync()`ed to the configured durability barrier **before** sink write;
-  crash may drop an in-flight batch, and power-loss protection requires
-  `.fsync_data`/`.fsync_full`, not `.memory_only`) or
-  `DeliveryMode.at_least_once` (checkpoint saved **after** the entire batch is
-  acknowledged by the sink; crash replays uncommitted suffix and requires an
-  idempotent sink for deduplication).
-- **Honest persistence barriers:** `CheckpointStore.save` and
-  `TelemetrySpool.append` inherit `storage.journal` durability tiers
-  (`.memory_only`, `.buffered_write`, `.fsync_data`, `.fsync_full`). Under
-  `.buffered_write`, `synced == false` until `sync()` completes; OS flush
-  barriers cannot protect against non-compliant hardware write-back caches.
-- **No hard real-time claims:** `flow.telemetry` separates deterministic
-  event/manual clock domains from wall-clock jitter and makes no hard real-time,
-  WCET, or functional-safety guarantees.
+- **No end-to-end "exactly-once" promise:** `CheckpointStore` offers `.at_most_once` (checkpoint saved and synced before sink write; a crash may drop an in-flight batch) or `.at_least_once` (saved after sink ack; crash replays require an idempotent sink).
+- **Durability inherits `storage.journal`:** `.buffered_write` is not power-loss durable until `sync()` finishes, and OS flush barriers cannot override non-compliant hardware caches.
+- **Not hard real-time:** `flow.telemetry` separates event/manual clocks from wall-clock jitter and makes no WCET or functional-safety claims.
 
 ## Documentation
 
-- [Architecture and import DAG](docs/architecture.md) · [API design](docs/api-design.md)
-- [Ownership, lifetime, and concurrency](docs/ownership-lifetime.md) · [Mathematical laws](docs/laws.md)
-- [DRIFT contracts](docs/contract.md) · [Testing](docs/testing.md) · [Governance](docs/governance.md) · [Evidence](docs/evidence.md)
-- [Release checklist](docs/release.md)
+- [Architecture & Import DAG](docs/architecture.md) · [API Design](docs/api-design.md)
+- [Ownership, Lifetime & Concurrency](docs/ownership-lifetime.md) · [Mathematical Laws](docs/laws.md)
+- [Behaviour Contracts (DRIFT)](docs/contract.md) · [Testing](docs/testing.md) · [Governance](docs/governance.md) · [Evidence](docs/evidence.md) · [Release Checklist](docs/release.md)
 
 ## Verification & Development
 
-Pinned toolchain baselines live in machine-readable files: compiler baseline in
-[`.v-version`](.v-version) (`V 0.5.3`) and [`tools/v-commit`](tools/v-commit),
-static policy schema in [`vlint.toml`](vlint.toml), and DRIFT CLI/source pins
-in [`tools/drift/cli-version`](tools/drift/cli-version) and
-[`tools/drift/revision`](tools/drift/revision) (3 contracts / 30 cases).
-
-Install the pinned runtime dependencies declared in
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) into `~/.vmodules/` or
-check them out as sibling directories (`base`, `memory`, `kernels`,
-`collections`, `codec`, `tasks`, `storage`).
+Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
+[`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (3 contracts / 30
+cases, all owner-approved). Install dependencies in `~/.vmodules` or as sibling
+checkouts.
 
 ```sh
-make check   # imports, docs and Quick Start, external probe, fmt, vet, tests,
-             # ASan/LSan/UBSan, TSan, lint, DRIFT with mutants, bridge provenance
-make package # reproducible source archive and SHA256SUMS in .build/dist
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check   # full local verification gate (includes lsan + tsan)
+make package                                  # reproducible source archive and SHA256SUMS in .build/dist
 ```
 
-[Organization CI](https://github.com/radoxv/.github) runs documentation checks,
-native Linux and Windows tests, and Linux sanitizer, TSan, external-probe, and
-`vlint` checks. The local DRIFT gate is separate from ordinary CI; see
-[docs/governance.md](docs/governance.md) and [docs/evidence.md](docs/evidence.md).
+<details>
+<summary>Individual verification targets</summary>
+
+`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make tsan`, `make lint`, `make drift-check`, `make drift-gate`, and `make bridge-provenance`.
+
+</details>
+
+Shared CI in [`radoxv/.github`](https://github.com/radoxv/.github) runs docs
+checks, native Linux/Windows tests, Linux ASan/LSan/UBSan and TSan checks,
+`vlint`, and DRIFT schema validation. The mutation-backed DRIFT gate runs
+locally and on protected releases.
 
 ## Community & Support
 
@@ -242,4 +167,6 @@ native Linux and Windows tests, and Linux sanitizer, TSan, external-probe, and
 - [Support](https://github.com/radoxv/.github/blob/main/SUPPORT.md) · [Security reporting](.github/SECURITY.md) · [Changelog](CHANGELOG.md)
 - Sponsor development on GitHub Sponsors: [rad-ox](https://github.com/sponsors/rad-ox)
 
-Released under the [MIT License](LICENSE).
+## License
+
+MIT — see [`LICENSE`](LICENSE).
