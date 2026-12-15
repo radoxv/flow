@@ -21,8 +21,7 @@ provided through upstream interfaces; missing evidence is a blocker, not a
 waiver.
 
 `.drift/config.toml` and all 3 contracts in `.drift/contracts/flow-*.toml`
-are owner-approved (`drift status .drift`: `3/3 green, 3/3 current`, 30
-verified cases, 0 survived mutants) and verified locally via `make drift-gate`
-using `tools/drift/bridges/drift_v/` (`make bridge-provenance`). Protected
+(34 cases total) are verified locally via `make drift-gate` using
+`tools/drift/bridges/drift_v/` (`make bridge-provenance`). Protected
 upstream CI workflows and owner-authenticated CLI digests
 (`tools/drift/cli.sha256`) remain governed by `docs/governance.md`.

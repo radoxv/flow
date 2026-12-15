@@ -8,6 +8,32 @@ import math
 import time
 import x.json2
 
+const drift_swag_mod = u64(1_000_000_007)
+
+struct DriftMat2 {
+	a00 u64
+	a01 u64
+	a10 u64
+	a11 u64
+}
+
+fn drift_mat2_mul(l DriftMat2, r DriftMat2) DriftMat2 {
+	return DriftMat2{
+		a00: (l.a00 * r.a00 + l.a01 * r.a10) % drift_swag_mod
+		a01: (l.a00 * r.a01 + l.a01 * r.a11) % drift_swag_mod
+		a10: (l.a10 * r.a00 + l.a11 * r.a10) % drift_swag_mod
+		a11: (l.a10 * r.a01 + l.a11 * r.a11) % drift_swag_mod
+	}
+}
+
+fn drift_min_i64(a i64, b i64) i64 {
+	return if a <= b { a } else { b }
+}
+
+fn drift_max_i64(a i64, b i64) i64 {
+	return if a >= b { a } else { b }
+}
+
 fn w_when_i64_list(ctx &drift_v.DriftContext, case_id string, key string) ![]i64 {
 	raw := ctx.when_any(case_id, key)!
 	arr := raw.as_array()
@@ -359,6 +385,225 @@ fn run_window_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'window_index_evict_reuse' {
+			cap := int(ctx.when_int(case_id, 'int_input')!)
+			size_s := ctx.when_int(case_id, 'int_arg')!
+			mut eng := window.new_window_engine(window.WindowConfig{
+				kind:               .tumbling
+				clock_domain:       .event_time
+				late_policy:        .fail
+				nan_policy:         .reject
+				size:               time.Duration(size_s) * time.second
+				allowed_lateness:   0
+				max_active_windows: cap
+			})!
+			defer {
+				eng.destroy()
+			}
+			_ = eng.accept_ns(1, 2 * i64(time.second), 10.0)!
+			_ = eng.accept_ns(2, 3 * i64(time.second), 20.0)!
+			_ = eng.accept_ns(3, 12 * i64(time.second), 30.0)!
+			_ = eng.accept_ns(4, 13 * i64(time.second), 40.0)!
+			mut b1 := eng.advance_watermark_ns(10 * i64(time.second))!
+			int_out = i64(b1.len())
+			b1.destroy()
+			// Update surviving key 3 and reuse the 2 freed slots with keys 5 and 6.
+			_ = eng.accept_ns(3, 15 * i64(time.second), 50.0)!
+			_ = eng.accept_ns(5, 22 * i64(time.second), 60.0)!
+			_ = eng.accept_ns(6, 23 * i64(time.second), 70.0)!
+			int_sec = i64(eng.active_window_count())
+			// Atomic batch rollback on late event preserves index, slots, and late_failed == 0.
+			bad_batch := [
+				window.WindowEvent{
+					key:      3
+					event_ns: 16 * i64(time.second)
+					value:    99.0
+				},
+				window.WindowEvent{
+					key:      1
+					event_ns: 3 * i64(time.second)
+					value:    1.0
+				},
+			]
+			defer {
+				unsafe { bad_batch.free() }
+			}
+			mut batch_rolled_back := false
+			if _ := eng.accept_events_atomic(bad_batch) {
+			} else {
+				batch_rolled_back = errors.code_of(err) == window.err_late_data
+				errors.destroy_error(err)
+			}
+			bool_out = batch_rolled_back && eng.active_window_count() == cap
+				&& eng.stats().late_failed == 0
+			// Capacity saturation fails closed with 50107.
+			if _ := eng.accept_ns(7, 25 * i64(time.second), 1.0) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut bf := eng.flush_all()!
+			defer {
+				bf.destroy()
+			}
+			int_tert = i64(bf.len())
+			if bf.len() == 4 {
+				r0 := bf.at(0)!
+				r1 := bf.at(1)!
+				r2 := bf.at(2)!
+				r3 := bf.at(3)!
+				r0_sum := r0.stats.sum()!
+				bool_sec = r0.key == 3 && r0.stats.count() == 2 && math.abs(r0_sum - 80.0) < 1e-9
+					&& r1.key == 4 && r2.key == 5 && r3.key == 6 && eng.active_window_count() == 0
+			}
+		}
+		'watermark_tree_extremes' {
+			n_src := int(ctx.when_int(case_id, 'int_input')!)
+			mut wt := window.new_watermark_tracker(window.WatermarkConfig{
+				source_count:         n_src
+				max_out_of_orderness: 0
+				order_policy:         .clamp_monotonic
+			})!
+			defer {
+				wt.destroy()
+			}
+			_ = wt.observe_ns(0, min_i64)!
+			_ = wt.observe_ns(1, 0)!
+			_ = wt.observe_ns(2, max_i64)!
+			_ = wt.observe_ns(3, max_i64)!
+			r_min := wt.observe_ns(4, max_i64)!
+			r_zero := wt.set_source_idle(0, true)!
+			bool_out = r_min.valid && r_min.watermark_ns == min_i64 && r_zero.valid
+			int_out = r_zero.watermark_ns
+			r_max := wt.set_source_idle(1, true)!
+			_ = wt.set_source_idle(2, true)!
+			_ = wt.set_source_idle(3, true)!
+			r_all_idle := wt.set_source_idle(4, true)!
+			r_react := wt.set_source_idle(0, false)!
+			sr0 := wt.source_reading(0)!
+			bool_sec = r_max.valid && r_max.watermark_ns == max_i64 && r_all_idle.valid
+				&& r_all_idle.watermark_ns == max_i64 && r_react.valid
+				&& r_react.watermark_ns == max_i64 && sr0.valid && sr0.watermark_ns == min_i64
+			int_sec = i64(wt.source_count())
+			text_out = '${r_min.watermark_ns}:${r_max.watermark_ns}'
+		}
+		'swag_noncommutative_fifo' {
+			cap := int(ctx.when_int(case_id, 'int_limit')!)
+			mut sm := window.new_swag[DriftMat2](window.SwagConfig{ capacity: cap }, drift_mat2_mul)!
+			defer {
+				sm.destroy()
+			}
+			m_a := DriftMat2{
+				a00: 1
+				a01: 2
+				a10: 0
+				a11: 1
+			}
+			m_b := DriftMat2{
+				a00: 1
+				a01: 0
+				a10: 3
+				a11: 1
+			}
+			m_c := DriftMat2{
+				a00: 2
+				a01: 1
+				a10: 1
+				a11: 3
+			}
+			m_d := DriftMat2{
+				a00: 4
+				a01: 5
+				a10: 2
+				a11: 1
+			}
+			sm.push(m_a)!
+			sm.push(m_b)!
+			sm.push(m_c)!
+			popped := sm.pop()!
+			sm.push(m_d)!
+			q := sm.query()!
+			exp := drift_mat2_mul(drift_mat2_mul(m_b, m_c), m_d)
+			rev := drift_mat2_mul(m_d, drift_mat2_mul(m_b, m_c))
+			bool_out = popped == m_a && q == exp && exp != rev
+			int_out = i64(q.a00)
+			items_out = []json2.Any{cap: 4}
+			items_out << json2.Any(i64(q.a00))
+			items_out << json2.Any(i64(q.a01))
+			items_out << json2.Any(i64(q.a10))
+			items_out << json2.Any(i64(q.a11))
+
+			mut smin := window.new_swag[i64](window.SwagConfig{ capacity: cap }, drift_min_i64)!
+			defer {
+				smin.destroy()
+			}
+			mut smax := window.new_swag[i64](window.SwagConfig{ capacity: cap }, drift_max_i64)!
+			defer {
+				smax.destroy()
+			}
+			smin.push(5)!
+			smin.push(20)!
+			smin.push(10)!
+			_ = smin.pop()!
+			smin.push(15)!
+			int_sec = smin.query()!
+
+			smax.push(5)!
+			smax.push(20)!
+			smax.push(10)!
+			_ = smax.pop()!
+			smax.push(15)!
+			int_tert = smax.query()!
+			smin.clear()
+			smax.clear()
+			bool_sec = smin.is_empty() && smax.is_empty() && smin.cap() == cap
+		}
+		'swag_fail_closed_bounds' {
+			cap := int(ctx.when_int(case_id, 'int_limit')!)
+			if mut s0 := window.new_swag[i64](window.SwagConfig{ capacity: 0 }, drift_min_i64) {
+				s0.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			mut z := window.Swag[i64]{}
+			if _ := z.push(1) {
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			mut s := window.new_swag[i64](window.SwagConfig{ capacity: cap }, drift_min_i64)!
+			defer {
+				s.destroy()
+			}
+			mut empty_pop_ok := false
+			if _ := s.query() {
+			} else {
+				int_tert = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			if _ := s.pop() {
+			} else {
+				empty_pop_ok = errors.code_of(err) == window.err_empty_window
+				errors.destroy_error(err)
+			}
+			bool_out = empty_pop_ok
+			s.push(10)!
+			s.push(20)!
+			if _ := s.push(30) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			len_ok := s.len() == cap && (s.query() or { -1 }) == 10
+			p0 := s.pop()!
+			p1 := s.pop()!
+			bool_sec = len_ok && p0 == 10 && p1 == 20 && s.is_empty()
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -410,6 +655,10 @@ fn test_flow_window_contract() ! {
 		'allowed-lateness-late-firing-and-purge',
 		'processing-time-manual-clock-deterministic',
 		'window-unset-policy-and-zero-value-rejected',
+		'window-index-eviction-reuse-and-batch-atomic',
+		'watermark-tree-extreme-bounds-and-idle-churn',
+		'swag-noncommutative-fifo-and-transfer',
+		'swag-bounds-empty-full-and-uninit-rejected',
 	]
 	defer {
 		unsafe { cases.free() }

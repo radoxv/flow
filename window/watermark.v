@@ -2,6 +2,7 @@ module window
 
 import base.clock
 import base.errors
+import memory
 import time
 
 // WatermarkOrderPolicy controls how WatermarkTracker handles out-of-order regressions.
@@ -48,55 +49,132 @@ mut:
 	wm_ns        i64
 }
 
+struct WatermarkTreeNode {
+mut:
+	valid bool
+	val   i64
+}
+
+@[inline]
+fn combine_wm_nodes(a WatermarkTreeNode, b WatermarkTreeNode) WatermarkTreeNode {
+	if !a.valid {
+		return b
+	}
+	if !b.valid {
+		return a
+	}
+	return if a.val <= b.val { a } else { b }
+}
+
+fn compute_tree_leaf_base(source_count int) !int {
+	if source_count <= 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'source_count must be positive')
+	}
+	target := u64(source_count)
+	mut base := u64(1)
+	for base < target {
+		if base > u64(max_int) / u64(4) {
+			return errors.new_literal(err_overflow, .invalid_input, 'watermark tree size overflow')
+		}
+		base <<= 1
+	}
+	if base > u64(max_int) / u64(2) {
+		return errors.new_literal(err_overflow, .invalid_input, 'watermark tree size overflow')
+	}
+	return int(base)
+}
+
 // WatermarkTracker tracks monotonic multi-source watermarks with explicit idleness.
 // Single-owner heap container; call destroy() idempotently under -gc none.
 pub struct WatermarkTracker {
 	cfg WatermarkConfig
 mut:
-	initialized  bool
-	has_global   bool
-	global_wm_ns i64
-	sources      []WatermarkSourceState
+	initialized       bool
+	has_global        bool
+	global_wm_ns      i64
+	active_count      int
+	active_without_wm int
+	leaf_base         int
+	sources           []WatermarkSourceState
+	tree              []WatermarkTreeNode
+}
+
+fn check_watermark_alloc_bounds(source_count int, tree_len int) ! {
+	if !memory.check_array_metadata_cap(source_count, u64(sizeof(WatermarkSourceState))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'watermark source table allocation size overflow')
+	}
+	if !memory.check_array_metadata_cap(tree_len, u64(sizeof(WatermarkTreeNode))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'watermark tree allocation size overflow')
+	}
 }
 
 // new_watermark_tracker constructs a validated WatermarkTracker.
 pub fn new_watermark_tracker(cfg WatermarkConfig) !WatermarkTracker {
 	cfg.validate()!
+	leaf_base := compute_tree_leaf_base(cfg.source_count)!
+	tree_len := leaf_base * 2
+	check_watermark_alloc_bounds(cfg.source_count, tree_len)!
 	sources := []WatermarkSourceState{len: cfg.source_count, cap: cfg.source_count}
+	tree := []WatermarkTreeNode{len: tree_len, cap: tree_len}
 	return WatermarkTracker{
-		cfg:         cfg
-		initialized: true
-		sources:     sources
+		cfg:               cfg
+		initialized:       true
+		active_count:      cfg.source_count
+		active_without_wm: cfg.source_count
+		leaf_base:         leaf_base
+		sources:           sources
+		tree:              tree
 	}
 }
 
 fn (w &WatermarkTracker) is_valid() bool {
 	return w.initialized && w.cfg.source_count > 0 && w.sources.len == w.cfg.source_count
+		&& w.leaf_base >= w.cfg.source_count && w.tree.len == w.leaf_base * 2
 }
 
-fn (mut w WatermarkTracker) recompute_global() {
-	mut active_count := 0
-	mut min_wm := i64(0)
-	mut first := true
-	for i := 0; i < w.sources.len; i++ {
-		if w.sources[i].idle {
-			continue
+fn (mut w WatermarkTracker) update_source_and_global(source_idx int, old_idle bool, old_has_wm bool) {
+	s := w.sources[source_idx]
+	was_active := !old_idle
+	now_active := !s.idle
+	if was_active && !now_active {
+		w.active_count--
+	} else if !was_active && now_active {
+		w.active_count++
+	}
+	was_active_no_wm := !old_idle && !old_has_wm
+	now_active_no_wm := !s.idle && !s.has_wm
+	if was_active_no_wm && !now_active_no_wm {
+		w.active_without_wm--
+	} else if !was_active_no_wm && now_active_no_wm {
+		w.active_without_wm++
+	}
+	leaf := if !s.idle && s.has_wm {
+		WatermarkTreeNode{
+			valid: true
+			val:   s.wm_ns
 		}
-		active_count++
-		if !w.sources[i].has_wm {
-			return
-		}
-		if first || w.sources[i].wm_ns < min_wm {
-			min_wm = w.sources[i].wm_ns
-			first = false
+	} else {
+		WatermarkTreeNode{}
+	}
+	mut pos := w.leaf_base + source_idx
+	if w.tree[pos].valid != leaf.valid || w.tree[pos].val != leaf.val {
+		w.tree[pos] = leaf
+		for pos > 1 {
+			pos >>= 1
+			left := pos * 2
+			merged := combine_wm_nodes(w.tree[left], w.tree[left + 1])
+			if w.tree[pos].valid == merged.valid && w.tree[pos].val == merged.val {
+				break
+			}
+			w.tree[pos] = merged
 		}
 	}
-	if active_count == 0 {
-		return
-	}
-	if !w.has_global || min_wm > w.global_wm_ns {
-		w.global_wm_ns = min_wm
-		w.has_global = true
+	if w.active_count > 0 && w.active_without_wm == 0 && w.tree[1].valid {
+		min_wm := w.tree[1].val
+		if !w.has_global || min_wm > w.global_wm_ns {
+			w.global_wm_ns = min_wm
+			w.has_global = true
+		}
 	}
 }
 
@@ -122,6 +200,8 @@ pub fn (mut w WatermarkTracker) observe_ns(source_idx int, event_ns i64) !Waterm
 		&& event_ns < w.sources[source_idx].max_event_ns {
 		return errors.new_literal(err_watermark_regression, .conflict, 'event timestamp regressed')
 	}
+	old_idle := w.sources[source_idx].idle
+	old_has_wm := w.sources[source_idx].has_wm
 	w.sources[source_idx].idle = false
 	if !w.sources[source_idx].has_event || event_ns > w.sources[source_idx].max_event_ns {
 		w.sources[source_idx].max_event_ns = event_ns
@@ -131,7 +211,7 @@ pub fn (mut w WatermarkTracker) observe_ns(source_idx int, event_ns i64) !Waterm
 		w.sources[source_idx].wm_ns = cand_wm
 		w.sources[source_idx].has_wm = true
 	}
-	w.recompute_global()
+	w.update_source_and_global(source_idx, old_idle, old_has_wm)
 	return WatermarkReading{
 		valid:        w.has_global
 		watermark_ns: w.global_wm_ns
@@ -150,12 +230,14 @@ pub fn (mut w WatermarkTracker) advance_source_ns(source_idx int, wm_ns i64) !Wa
 		&& wm_ns < w.sources[source_idx].wm_ns {
 		return errors.new_literal(err_watermark_regression, .conflict, 'source watermark regressed')
 	}
+	old_idle := w.sources[source_idx].idle
+	old_has_wm := w.sources[source_idx].has_wm
 	w.sources[source_idx].idle = false
 	if !w.sources[source_idx].has_wm || wm_ns > w.sources[source_idx].wm_ns {
 		w.sources[source_idx].wm_ns = wm_ns
 		w.sources[source_idx].has_wm = true
 	}
-	w.recompute_global()
+	w.update_source_and_global(source_idx, old_idle, old_has_wm)
 	return WatermarkReading{
 		valid:        w.has_global
 		watermark_ns: w.global_wm_ns
@@ -170,8 +252,10 @@ pub fn (mut w WatermarkTracker) set_source_idle(source_idx int, idle bool) !Wate
 	if source_idx < 0 || source_idx >= w.sources.len {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'source_idx out of range')
 	}
+	old_idle := w.sources[source_idx].idle
+	old_has_wm := w.sources[source_idx].has_wm
 	w.sources[source_idx].idle = idle
-	w.recompute_global()
+	w.update_source_and_global(source_idx, old_idle, old_has_wm)
 	return WatermarkReading{
 		valid:        w.has_global
 		watermark_ns: w.global_wm_ns
@@ -208,10 +292,13 @@ pub fn (w &WatermarkTracker) source_count() int {
 	return w.sources.len
 }
 
-// destroy releases owned source state idempotently under -gc none.
+// destroy releases owned source and tree state idempotently under -gc none.
 pub fn (mut w WatermarkTracker) destroy() {
 	if w.sources.cap > 0 {
 		unsafe { w.sources.free() }
+	}
+	if w.tree.cap > 0 {
+		unsafe { w.tree.free() }
 	}
 	w = WatermarkTracker{}
 }

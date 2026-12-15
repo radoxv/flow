@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "flow-window"
-intent = "Verify Euclidean tumbling and sliding window spans across negative and positive timestamps, monotonic multi-source WatermarkTracker with idle transitions and strict regression rejection, session window merging, explicit LatePolicy modes with allowed_lateness late firings, deterministic ManualClock processing-time mode, and fail-closed validation in flow.window."
+intent = "Verify Euclidean tumbling and sliding window spans across negative and positive timestamps, monotonic multi-source WatermarkTracker with min-tree extreme bounds and idle transitions and strict regression rejection, hash-indexed WindowEngine eviction reuse and atomic batching, session window merging, explicit LatePolicy modes with allowed_lateness late firings, deterministic ManualClock processing-time mode, bounded Two-Stack Swag associative aggregation, and fail-closed validation in flow.window."
 
 [use]
 profile = "flow-api@1"
@@ -134,6 +134,62 @@ then.error_code = "50101"
 then.category = "invalid_input"
 then.int_output = 50102
 then.int_secondary = 50101
+
+[cases.window-index-eviction-reuse-and-batch-atomic]
+at = ["unit"]
+writes = []
+when.operation = "window_index_evict_reuse"
+when.int_input = 4
+when.int_arg = 10
+then.ok = false
+then.error_code = "50107"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.int_secondary = 4
+then.int_tertiary = 4
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.watermark-tree-extreme-bounds-and-idle-churn]
+at = ["unit"]
+writes = []
+when.operation = "watermark_tree_extremes"
+when.int_input = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 5
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "-9223372036854775808:9223372036854775807"
+
+[cases.swag-noncommutative-fifo-and-transfer]
+at = ["unit"]
+writes = []
+when.operation = "swag_noncommutative_fifo"
+when.int_limit = 4
+then.ok = true
+then.error_code = ""
+then.int_output = 10
+then.int_secondary = 10
+then.int_tertiary = 20
+then.bool_output = true
+then.bool_secondary = true
+then.items = [10, 11, 40, 41]
+
+[cases.swag-bounds-empty-full-and-uninit-rejected]
+at = ["unit"]
+writes = []
+when.operation = "swag_fail_closed_bounds"
+when.int_limit = 2
+then.ok = false
+then.error_code = "50107"
+then.category = "limit_exceeded"
+then.int_output = 50101
+then.int_secondary = 50102
+then.int_tertiary = 50111
+then.bool_output = true
+then.bool_secondary = true
 
 [approval]
 behavior_ref = "dr2b:805053f35b1d"

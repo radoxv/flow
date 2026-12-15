@@ -3,12 +3,12 @@
 DRIFT schema `0.3` is the sole authoritative source for approved behavioural
 contracts (pins in `tools/drift/cli-version` and `tools/drift/revision`).
 `README.md` and `docs/modules/*.md` explain the API; they never override
-approved contracts. `.drift/config.toml` and all 3 contracts are owner-approved
-and verified via `make drift-gate`.
+approved contracts. `.drift/config.toml` and all 3 contracts are verified via
+`make drift-gate` (requiring current owner approval on every contract).
 
-## Contract Plan (3 Modules / 30 Cases)
+## Contract Plan (3 Modules / 34 Cases)
 
-All 3 contracts (10 cases each) use the typed `flow-api@1` profile
+All 3 contracts (`flow-core`: 10 cases, `flow-window`: 14 cases, `flow-telemetry`: 10 cases) use the typed `flow-api@1` profile
 (`.drift/profiles/flow-api@1.toml`), where:
 - Every case has explicit `when.*` inputs and its exact scenario and slot
   mapping documented in the registry below (DRIFT 0.3 canonical TOML forbids
@@ -22,10 +22,10 @@ All 3 contracts (10 cases each) use the typed `flow-api@1` profile
 | Contract file | Module | Code binding | Cases |
 |---|---|---|---:|
 | `.drift/contracts/flow-core.toml` | `flow` | `*.v` | 10 |
-| `.drift/contracts/flow-window.toml` | `flow.window` | `window/*.v` | 10 |
+| `.drift/contracts/flow-window.toml` | `flow.window` | `window/*.v` | 14 |
 | `.drift/contracts/flow-telemetry.toml` | `flow.telemetry` | `telemetry/*.v` | 10 |
 
-## Case Scenario & Slot Mapping Registry (30 Cases)
+## Case Scenario & Slot Mapping Registry (34 Cases)
 
 ### `flow-core`
 
@@ -52,6 +52,10 @@ All 3 contracts (10 cases each) use the typed `flow-api@1` profile
 - **`allowed-lateness-late-firing-and-purge`:** tumbling 10s engine with `allowed_lateness = 5s`, `.drop`: accept `(t=2s, 10.0)`, advance watermark to `10s` -> initial emit (`bool_output = !is_late_firing`); accept late-but-allowed `(t=4s, 30.0)`, advance watermark to `12s` -> emits updated window (`is_late_firing == true`, `int_output = count (2)`, `int_secondary = int(mean) (20)`); advance watermark to `15s` -> emits `0` duplicate windows and purges (`int_tertiary = active_window_count (0)`, `bool_secondary = true`).
 - **`processing-time-manual-clock-deterministic`:** `.processing_time` tumbling 10s engine driven by `base.clock.ManualClock`: calling event-time `accept` fails `int_output = 50104` (`err_clock_domain_mismatch`); `accept_at_clock` at `t=0s` and after `ManualClock.advance(5s)`, then watermark at `10s` emits exact span `text_output = "0:10000000000"` with `int_secondary = count (2)` (`ok = true`).
 - **`window-unset-policy-and-zero-value-rejected`:** `WindowConfig` with `.unset` late policy fails `50101` (`.invalid_input`), invalid sliding `slide > size` fails `int_secondary = 50101`, and zero-value `WindowEngine{}.flush_all()` fails `int_output = 50102` (`err_uninitialized`).
+- **`window-index-eviction-reuse-and-batch-atomic`:** 10s tumbling `WindowEngine` (`cap = when.int_input (4)`, `LatePolicy.fail`): fill 4 active windows across `[0, 10s)` and `[10s, 20s)`, advance watermark to `10s` purging `int_output = 2` windows, update surviving key 3 and reuse the 2 freed slots (`int_secondary = 4`), verify `accept_events_atomic` rolls back on a mid-batch late event preserving index/slots and `late_failed == 0` (`bool_output = true`), confirm full-table insert fails `50107` (`.limit_exceeded`), and `flush_all()` emits all `int_tertiary = 4` windows in exact `(end_ns, start_ns, key)` order (`bool_secondary = true`).
+- **`watermark-tree-extreme-bounds-and-idle-churn`:** 5-source `WatermarkTracker` (`max_out_of_orderness = 0`, `.clamp_monotonic`) observes `min_i64`, `0`, and `max_i64` across non-power-of-two sources -> establishes `min_i64` (`bool_output = true`), idling source 0 advances to `int_output = 0`, idling source 1 advances to `max_i64`, idling all sources and reactivating lagging source 0 holds `max_i64` monotonically (`bool_secondary = true`, `int_secondary = 5`, `text_output = "-9223372036854775808:9223372036854775807"`).
+- **`swag-noncommutative-fifo-and-transfer`:** `Swag` (`cap = when.int_limit (4)`) over exact 2×2 matrices mod `1_000_000_007`: push `A, B, C`, pop `A` (triggers back->front transfer), push `D`, query `front_agg ⊗ back_agg = (B * C) * D` -> `items = [10, 11, 40, 41]`, `int_output = 10`, matching left-to-right oracle and differing from reversed `D * (B * C)` (`bool_output = true`); non-invertible `min`/`max` `Swag[i64]` evicting old min yields `int_secondary = 10`, `int_tertiary = 20`, and `clear()` resets to empty (`bool_secondary = true`).
+- **`swag-bounds-empty-full-and-uninit-rejected`:** `SwagConfig{ capacity: 0 }` fails `int_output = 50101` (`err_invalid_config`), zero-value `Swag[i64]{}.push(1)` fails `int_secondary = 50102` (`err_uninitialized`), empty `query()`/`pop()` fail `int_tertiary = 50111` (`err_empty_window`, `bool_output = true`), and pushing past `cap = when.int_limit (2)` fails atomically `50107` (`.limit_exceeded`) leaving `len() == 2` and `query() == 10` (`bool_secondary = true`).
 
 ### `flow-telemetry`
 

@@ -4,6 +4,28 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.2.0
+
+- `flow.window`: replace linear `O(W)` window lookup and free-slot scans in
+  `WindowEngine` with a fixed-capacity open-addressing hash index on
+  `(key, start_ns, end_ns)` using backward-shift deletion (for `.tumbling` and
+  `.sliding`) paired with a `[]u64` CTZ free-slot bitmap, preserving exact
+  emission ordering, `accept_events_atomic` rollback/commit parity, diagnostic
+  counters, and zero post-init hot-path allocations.
+- `flow.window`: replace linear `O(P)` source scans in `WatermarkTracker` with
+  a preallocated iterative min-segment tree (`O(log P)` updates with
+  early-exit) using explicit `{valid, val}` leaf nodes and `active_count` /
+  `active_without_wm` tracking, handling real `min_i64`, `0`, and `max_i64`
+  watermarks without sentinel collisions.
+- `flow.window`: add bounded Two-Stack Sliding Window Aggregator `Swag[T]`
+  (`SwagConfig`, `CombineFn[T]`, `new_swag`, `push`, `pop`, `query`, `clear`,
+  `destroy`) backed by preallocated `memory.Buffer[T]` storage for `O(1)`
+  amortized `push`/`pop` and `O(1)` worst-case `query` over arbitrary total
+  associative semigroups/monoids (including non-invertible and non-commutative
+  operators in exact oldest-to-newest `front_agg ⊗ back_agg` order).
+- CI/release: update `v_deps` pins in `.github/workflows/ci.yml` and enable
+  `attach_drift_evidence: true` in `.github/workflows/release.yml`.
+
 ## 0.1.2
 
 - Preserve caller writer errors from `CheckpointStore.export_to` unchanged,
