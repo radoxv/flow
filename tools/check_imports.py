@@ -53,6 +53,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'kernels.numeric',
         'kernels.stats',
         'math',
+        'math.bits',
         'time',
     },
     'flow.telemetry': {

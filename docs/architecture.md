@@ -22,14 +22,14 @@ flow.v                          # Layer 0: root module `flow` (version, error co
 channel.v                       # Layer 0: bounded concurrent Channel[T] + BackpressurePolicy
 pipeline.v                      # Layer 0: zero-boxing SourceRef, StageRef, BatchSinkRef, fused/channel pipelines
 checkpoint.v                    # Layer 0: CheckpointStore backed by storage.journal (at_most_once / at_least_once)
-window/                         # Layer 0: `flow.window` (WindowSpan, WatermarkTracker, WindowEngine, StatsAggregate, IntAggregate)
+window/                         # Layer 0: `flow.window` (WindowSpan, WatermarkTracker, WindowEngine, StatsAggregate, IntAggregate, Swag[T])
 telemetry/                      # Layer 1: `flow.telemetry` (V6 `telemetry`: Sample, SampleBatch, SensorRef, TelemetrySpool, TelemetryWindow)
 docs/
   architecture.md               # This document
   api-design.md                 # Design Standard 0.2 rules and API review checklist
   ownership-lifetime.md         # GC default & -gc none ownership, concurrency, delivery & durability, error atomicity
   laws.md                       # Mathematical laws and independent oracles per module
-  contract.md                   # DRIFT 0.3 assurance boundary and 30-case scenario registry
+  contract.md                   # DRIFT 0.3 assurance boundary and 34-case scenario registry
   testing.md                    # Verification gates (unit, laws, crash/corruption, LSan, TSan, vlint, DRIFT)
   governance.md                 # Owner-controlled DRIFT governance activation
   evidence.md                   # Evidence capture and reproducibility
@@ -38,7 +38,7 @@ docs/
 .drift/
   config.toml                   # Area configuration (owner approval required)
   profiles/flow-api@1.toml      # Typed domain profile
-  contracts/flow-*.toml         # 3 behavioural contracts (10 cases each = 30 cases)
+  contracts/flow-*.toml         # 3 behavioural contracts (34 cases total)
 vlint.toml                      # Fail-closed schema v2 policy (gc_none = true, v_version = "0.5.3")
 examples/basic/                 # Compilable runnable tour across all 3 modules
 tools/                          # Dev-only scripts, tools/v-commit, and tools/drift/ (bridge, tests, runners)
@@ -66,15 +66,15 @@ radoxv/flow (Phase 03 — Core / Infra, Layer 3c):
                                  vlib:{sync,sync.stdatomic,time}
             flow.window      ──► base.{errors,clock}, memory,
                                  kernels, kernels.{numeric,stats},
-                                 vlib:{math,time}
+                                 vlib:{math,math.bits,time}
 
-Direct external runtime dependencies declared in v.mod (zero cycles):
-  radoxv/storage     (v0.1.0) ──► base, memory, kernels, collections, codec (transitive), tasks
-  radoxv/tasks       (v0.1.1) ──► base, memory, collections
-  radoxv/collections (v0.1.1) ──► base, memory
-  radoxv/kernels     (v0.2.0) ──► base, memory
-  radoxv/memory      (v0.1.0) ──► base
-  radoxv/base        (v0.2.2) ──► vlib only
+Direct external runtime dependencies declared in v.mod (zero cycles; exact tested refs live in .github/workflows/ci.yml):
+  radoxv/storage     ──► base, memory, kernels, collections, codec (transitive), tasks
+  radoxv/tasks       ──► base, memory, collections
+  radoxv/collections ──► base, memory
+  radoxv/kernels     ──► base, memory
+  radoxv/memory      ──► base
+  radoxv/base        ──► vlib only
 ```
 
 > **Note on `collections.hash` in `flow`:** V 0.5.3's default `-skip-unused`
@@ -87,8 +87,8 @@ Direct external runtime dependencies declared in v.mod (zero cycles):
 
 > **Note on `codec`:** `flow` production source files **never** import `codec`
 > (`tools/check_imports.py` forbids `codec` in `flow`). Because `radoxv/storage`
-> transitively imports `radoxv/codec`, `.github/workflows/ci.yml` includes
-> `radoxv/codec@v0.1.1:codec` in `v_deps` so CI can compile `storage.journal`,
+> transitively imports `radoxv/codec`, `.github/workflows/ci.yml` includes the
+> pinned `radoxv/codec` entry in `v_deps` so CI can compile `storage.journal`,
 > while `v.mod` lists only `flow`'s 6 direct runtime dependencies.
 
 ### Runtime vs Dev Import Separation

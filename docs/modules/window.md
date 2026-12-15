@@ -3,7 +3,7 @@
 - **Import:** `import flow.window`
 - **V6 Atlas Surface:** `flow.window` (P2)
 - **DAG Layer:** Layer 0 (zero internal `flow.*` imports)
-- **External Runtime Imports:** `base.errors`, `base.clock`, `kernels`, `kernels.numeric`, `kernels.stats`, `time`
+- **External Runtime Imports:** `base.errors`, `base.clock`, `memory`, `kernels`, `kernels.numeric`, `kernels.stats`, `math.bits`, `time`
 - **DRIFT Contract:** [`.drift/contracts/flow-window.toml`](../../.drift/contracts/flow-window.toml)
 
 ## 1. Responsibilities
@@ -15,7 +15,12 @@
    Exact sliding span count is `floor((ts - offset) / slide) - floor((ts - offset - size) / slide)`
    (bounded above by `ceil(size / slide)`).
 2. **Monotonic Multi-Source Watermarks (`WatermarkTracker`):** per-source
-   bounded out-of-orderness tracking with explicit `WatermarkOrderPolicy`:
+   bounded out-of-orderness tracking backed by a preallocated iterative
+   min-segment tree (`2 * P_pow2` nodes, `O(log P)` updates with early-exit,
+   0 post-init allocations) using explicit `{valid, val}` leaf nodes plus
+   `active_count` and `active_without_wm` counters (handling real `min_i64`,
+   `0`, and `max_i64` watermarks without sentinel collisions), with explicit
+   `WatermarkOrderPolicy`:
    - `.clamp_monotonic`: clamps candidate per-source watermark non-decreasingly.
    - `.reject_regression`: rejects raw per-source event-time regression
      (`event_ns < source_max_event_ns`) or `advance_source_ns` regression
@@ -27,7 +32,7 @@
      regresses (`max(global_prev, min_{active} wm_s)`). If all sources become
      idle after a global watermark was established, `current()` holds
      `global_prev`.
-3. **Associative Monoid Aggregators:**
+3. **Associative Monoid Aggregators & Two-Stack SWAG:**
    - `StatsAggregate`: zero-heap value wrapper combining `kernels.stats.Moments`
      and `kernels.numeric.Accumulator` (Neumaier compensated sum), staging both
      updates before committing so overflow/NaN under `.reject` leaves state
@@ -36,6 +41,25 @@
    - `IntAggregate`: zero-heap checked `i64` monoid (`count`, `sum`, `min`,
      `max`) satisfying exact identity and associativity on representable
      groupings (`err_overflow` atomic on `i64` overflow).
+   - `Swag[T]`: bounded Two-Stack Sliding Window Aggregator backed by
+     preallocated `memory.Buffer[T]` storage (0 allocations post-init,
+     idempotent `destroy()` under `-gc none`) providing `O(1)` amortized
+     `push`/`pop` (`<= 3` combines amortized per `(pop, push, query)` cycle,
+     or `<= 3 * cycles + W` from an already-filled window of size `W`) and
+     `O(1)` worst-case `query` for any total associative semigroup/monoid
+     operator `CombineFn[T]` — including non-invertible (`min`, `max`, `gcd`)
+     and non-commutative (e.g., 2×2 modular matrices, affine composition)
+     operators in exact oldest-to-newest `front_agg ⊗ back_agg` order. `T` and
+     all values returned by `combine` must be trivially-copyable, heap-free
+     value types (`clear()` and `destroy()` release only raw backing storage
+     and do not run element destructors under `-gc none`). Fails closed on
+     invalid capacity, nil `combine`, uninitialized state, empty `pop`/`query`
+     (`err_empty_window`), and full `push` (`err_limit_exceeded`). Exact
+     bit-for-bit parity with a linear fold requires mathematical associativity
+     (IEEE-754 `f64` addition is not strictly associative; callers using `f64`
+     operators must allow reassociation tolerance). On V 0.5.3 `-gc none`,
+     isolate narrow-scalar (`bool`/`u8`/`i32`) `query()`/`pop()` Result unwraps
+     into helper functions without `defer` (`vlang/v#33658`).
 4. **Windowed Aggregation Engine (`WindowEngine`):** supports `.tumbling`,
    `.sliding` (`0 < slide <= size`), and keyed `.session` (`session_gap > 0`,
    stable monotonic `session_id`, overlapping merge `[s1, e1) ∪ [s2, e2)` iff
@@ -43,6 +67,12 @@
    `.processing_time` via `base.clock.ManualClock` or `base.clock.SystemClock`),
    bounded `max_active_windows`, explicit `allowed_lateness` with
    `is_late_firing`, and explicit `LatePolicy` (`.drop`, `.side_output`, `.fail`).
+   Active tumbling/sliding windows are indexed by a fixed-capacity power-of-two
+   open-addressing hash table on `(key, start_ns, end_ns)` with backward-shift
+   deletion (`<= 0.5` load factor, zero tombstone decay), and free window slots
+   across all kinds are allocated via a `[]u64` bitmap using `math.bits.trailing_zeros_64`
+   with a lowest-free-word hint (0 post-init hot-path allocations, full
+   transactional participation in `accept_events_atomic`).
 
 ## 2. Lateness, Emission & Purge Rules
 
@@ -166,6 +196,27 @@ pub fn (a IntAggregate) min() !i64
 pub fn (a IntAggregate) max() !i64
 pub fn (mut a IntAggregate) add(x i64) !
 pub fn (a IntAggregate) merge(other IntAggregate) !IntAggregate
+
+pub type CombineFn[T] = fn (T, T) T
+
+pub struct SwagConfig {
+pub:
+	capacity int
+}
+pub fn (c SwagConfig) validate() !
+
+pub struct Swag[T] { ... }
+pub fn new_swag[T](cfg SwagConfig, combine CombineFn[T]) !Swag[T]
+pub fn (s &Swag[T]) is_valid() bool
+pub fn (s &Swag[T]) len() int
+pub fn (s &Swag[T]) cap() int
+pub fn (s &Swag[T]) is_empty() bool
+pub fn (s &Swag[T]) is_full() bool
+pub fn (mut s Swag[T]) push(item T) !
+pub fn (mut s Swag[T]) pop() !T
+pub fn (s &Swag[T]) query() !T
+pub fn (mut s Swag[T]) clear()
+pub fn (mut s Swag[T]) destroy()
 
 pub struct WindowConfig {
 pub:

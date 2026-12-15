@@ -6,6 +6,8 @@ module window
 import base.clock
 import base.errors
 import kernels
+import math.bits
+import memory
 import time
 
 // Local stable error codes for module flow.window (50100..50199).
@@ -461,6 +463,57 @@ fn sort_results_in_place(mut a []WindowResult) {
 	}
 }
 
+fn mix_u64(x u64) u64 {
+	mut z := x + u64(0x9e3779b97f4a7c15)
+	z = (z ^ (z >> 30)) * u64(0xbf58476d1ce4e5b9)
+	z = (z ^ (z >> 27)) * u64(0x94d049bb133111eb)
+	return z ^ (z >> 31)
+}
+
+fn hash_window_key(key u64, sp WindowSpan) u64 {
+	h1 := mix_u64(key)
+	h2 := mix_u64(u64(sp.start_ns) ^ (h1 * u64(0x9e3779b97f4a7c15)))
+	return mix_u64(u64(sp.end_ns) ^ (h2 * u64(0x9e3779b97f4a7c15)))
+}
+
+fn bitmap_word_count(max_active int) int {
+	return ((max_active - 1) / 64) + 1
+}
+
+fn reset_free_bitmap(mut bm []u64, max_active int) {
+	if bm.len == 0 {
+		return
+	}
+	last := bm.len - 1
+	for i := 0; i < last; i++ {
+		bm[i] = max_u64
+	}
+	rem := max_active % 64
+	if rem == 0 {
+		bm[last] = max_u64
+	} else {
+		bm[last] = (u64(1) << u64(rem)) - u64(1)
+	}
+}
+
+fn compute_hash_cap(max_active int) !int {
+	if max_active <= 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'max_active_windows must be positive')
+	}
+	if u64(max_active) > u64(max_int) / u64(2) {
+		return errors.new_literal(err_overflow, .invalid_input, 'window hash index capacity overflow')
+	}
+	target := u64(max_active) * u64(2)
+	mut cap := u64(16)
+	for cap < target {
+		if cap > u64(max_int) / u64(2) {
+			return errors.new_literal(err_overflow, .invalid_input, 'window hash index capacity overflow')
+		}
+		cap <<= 1
+	}
+	return int(cap)
+}
+
 // WindowEngine aggregates keyed time-windowed streams with bounded active windows,
 // explicit clock domains, allowed lateness, and deterministic emission/purge.
 // Single-owner heap container; call destroy() idempotently under -gc none.
@@ -473,6 +526,7 @@ mut:
 	next_session_id       u64
 	active_count          int
 	side_len              int
+	free_hint             int
 	st_accepted           u64
 	st_late_dropped       u64
 	st_late_side_output   u64
@@ -482,61 +536,225 @@ mut:
 	st_late_firings       u64
 	st_windows_purged     u64
 	windows               []ActiveWindow
+	free_bitmap           []u64
+	hash_slots            []int
 	side_output           []LateEvent
 	scratch_spans         []WindowSpan
+	scratch_slots         []int
+}
+
+fn check_window_engine_alloc_bounds(max_active int, hash_cap int, bm_words int, side_cap int, scratch_cap int) ! {
+	if !memory.check_array_metadata_cap(max_active, u64(sizeof(ActiveWindow))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'window table allocation size overflow')
+	}
+	if !memory.check_array_metadata_cap(bm_words, u64(sizeof(u64))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'window bitmap allocation size overflow')
+	}
+	if hash_cap > 0 && !memory.check_array_metadata_cap(hash_cap, u64(sizeof(int))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'window hash index allocation size overflow')
+	}
+	if side_cap > 0 && !memory.check_array_metadata_cap(side_cap, u64(sizeof(LateEvent))) {
+		return errors.new_literal(err_overflow, .invalid_input, 'side output allocation size overflow')
+	}
+	if scratch_cap > 0 {
+		if !memory.check_array_metadata_cap(scratch_cap, u64(sizeof(WindowSpan)))
+			|| !memory.check_array_metadata_cap(scratch_cap, u64(sizeof(int))) {
+			return errors.new_literal(err_overflow, .invalid_input, 'sliding scratch allocation size overflow')
+		}
+	}
 }
 
 // new_window_engine constructs a validated WindowEngine with pre-allocated bounded storage.
 pub fn new_window_engine(cfg WindowConfig) !WindowEngine {
 	cfg.validate()!
-	windows := []ActiveWindow{len: cfg.max_active_windows, cap: cfg.max_active_windows}
+	hash_cap := if cfg.kind != .session { compute_hash_cap(cfg.max_active_windows)! } else { 0 }
+	bm_words := bitmap_word_count(cfg.max_active_windows)
 	side_cap := if cfg.max_side_output > 0 { cfg.max_side_output } else { 0 }
-	side_output := if side_cap > 0 {
-		[]LateEvent{len: side_cap, cap: side_cap}
-	} else {
-		[]LateEvent{}
-	}
 	scratch_cap := if cfg.kind == .sliding {
 		int(1 + (i64(cfg.size) - 1) / i64(cfg.slide))
 	} else {
 		0
+	}
+	check_window_engine_alloc_bounds(cfg.max_active_windows, hash_cap, bm_words, side_cap,
+		scratch_cap)!
+	windows := []ActiveWindow{len: cfg.max_active_windows, cap: cfg.max_active_windows}
+	mut free_bitmap := []u64{len: bm_words, cap: bm_words}
+	reset_free_bitmap(mut free_bitmap, cfg.max_active_windows)
+	mut hash_slots := if hash_cap > 0 {
+		[]int{len: hash_cap, cap: hash_cap, init: -1}
+	} else {
+		[]int{}
+	}
+	side_output := if side_cap > 0 {
+		[]LateEvent{len: side_cap, cap: side_cap}
+	} else {
+		[]LateEvent{}
 	}
 	scratch_spans := if scratch_cap > 0 {
 		[]WindowSpan{len: scratch_cap, cap: scratch_cap}
 	} else {
 		[]WindowSpan{}
 	}
+	scratch_slots := if scratch_cap > 0 {
+		[]int{len: scratch_cap, cap: scratch_cap}
+	} else {
+		[]int{}
+	}
 	return WindowEngine{
 		cfg:             cfg
 		initialized:     true
 		next_session_id: 1
 		windows:         windows
+		free_bitmap:     free_bitmap
+		hash_slots:      hash_slots
 		side_output:     side_output
 		scratch_spans:   scratch_spans
+		scratch_slots:   scratch_slots
 	}
 }
 
 fn (e &WindowEngine) is_valid() bool {
-	return e.initialized && e.cfg.max_active_windows > 0
-		&& e.windows.len == e.cfg.max_active_windows
+	if !e.initialized || e.cfg.max_active_windows <= 0
+		|| e.windows.len != e.cfg.max_active_windows {
+		return false
+	}
+	if e.free_bitmap.len != bitmap_word_count(e.cfg.max_active_windows) {
+		return false
+	}
+	if e.cfg.kind != .session && e.hash_slots.len == 0 {
+		return false
+	}
+	if e.cfg.kind == .sliding
+		&& (e.scratch_spans.len == 0 || e.scratch_slots.len != e.scratch_spans.len) {
+		return false
+	}
+	return true
 }
 
 fn (e &WindowEngine) find_free_slot() int {
-	for i := 0; i < e.windows.len; i++ {
-		if !e.windows[i].used {
-			return i
+	if e.active_count >= e.cfg.max_active_windows || e.free_bitmap.len == 0 {
+		return -1
+	}
+	n_words := e.free_bitmap.len
+	mut w := e.free_hint
+	if w < 0 || w >= n_words {
+		w = 0
+	}
+	for _ in 0 .. n_words {
+		word := e.free_bitmap[w]
+		if word != 0 {
+			bit := bits.trailing_zeros_64(word)
+			idx := int((u64(w) << 6) | u64(bit))
+			if idx < e.windows.len {
+				return idx
+			}
+		}
+		w++
+		if w == n_words {
+			w = 0
 		}
 	}
 	return -1
 }
 
-fn (e &WindowEngine) find_window(key u64, sp WindowSpan) int {
-	for i := 0; i < e.windows.len; i++ {
-		if e.windows[i].used && e.windows[i].key == key && e.windows[i].span.equals(sp) {
-			return i
+fn (mut e WindowEngine) alloc_slot_at(idx int) {
+	w := idx >> 6
+	bit := u64(idx & 63)
+	e.free_bitmap[w] &= ~(u64(1) << bit)
+	if e.free_bitmap[w] != 0 {
+		if w > e.free_hint {
+			e.free_hint = w
 		}
+	} else if w >= e.free_hint {
+		e.free_hint = w + 1
+	}
+}
+
+fn (mut e WindowEngine) free_slot_at(idx int) {
+	w := idx >> 6
+	bit := u64(idx & 63)
+	e.free_bitmap[w] |= u64(1) << bit
+	if w < e.free_hint {
+		e.free_hint = w
+	}
+}
+
+fn (e &WindowEngine) find_window(key u64, sp WindowSpan) int {
+	if e.hash_slots.len == 0 {
+		return -1
+	}
+	mask := u64(e.hash_slots.len - 1)
+	imask := int(mask)
+	mut pos := int(hash_window_key(key, sp) & mask)
+	for _ in 0 .. e.hash_slots.len {
+		slot := e.hash_slots[pos]
+		if slot < 0 {
+			return -1
+		}
+		if e.windows[slot].key == key && e.windows[slot].span.equals(sp) {
+			return slot
+		}
+		pos = (pos + 1) & imask
 	}
 	return -1
+}
+
+fn (mut e WindowEngine) index_insert(slot int) {
+	if e.hash_slots.len == 0 {
+		return
+	}
+	mask := u64(e.hash_slots.len - 1)
+	imask := int(mask)
+	mut pos := int(hash_window_key(e.windows[slot].key, e.windows[slot].span) & mask)
+	for _ in 0 .. e.hash_slots.len {
+		if e.hash_slots[pos] < 0 {
+			e.hash_slots[pos] = slot
+			return
+		}
+		pos = (pos + 1) & imask
+	}
+}
+
+fn (mut e WindowEngine) index_remove(key u64, sp WindowSpan) {
+	if e.hash_slots.len == 0 {
+		return
+	}
+	mask := u64(e.hash_slots.len - 1)
+	imask := int(mask)
+	mut pos := int(hash_window_key(key, sp) & mask)
+	mut found := -1
+	for _ in 0 .. e.hash_slots.len {
+		slot := e.hash_slots[pos]
+		if slot < 0 {
+			return
+		}
+		if e.windows[slot].key == key && e.windows[slot].span.equals(sp) {
+			found = pos
+			break
+		}
+		pos = (pos + 1) & imask
+	}
+	if found < 0 {
+		return
+	}
+	mut hole := found
+	mut cur := (hole + 1) & imask
+	for _ in 0 .. e.hash_slots.len {
+		cand := e.hash_slots[cur]
+		if cand < 0 {
+			e.hash_slots[hole] = -1
+			return
+		}
+		home := int(hash_window_key(e.windows[cand].key, e.windows[cand].span) & mask)
+		dist_hole := (u64(hole) - u64(home)) & mask
+		dist_cur := (u64(cur) - u64(home)) & mask
+		if dist_hole < dist_cur {
+			e.hash_slots[hole] = cand
+			hole = cur
+		}
+		cur = (cur + 1) & imask
+	}
+	e.hash_slots[hole] = -1
 }
 
 // is_fully_late_ns reports whether an event at ts_ns is strictly past the sealed
@@ -640,6 +858,8 @@ fn (mut e WindowEngine) accept_tumbling(key u64, ts_ns i64, value f64) !AcceptSt
 		stats: st
 		dirty: true
 	}
+	e.alloc_slot_at(free_idx)
+	e.index_insert(free_idx)
 	e.active_count++
 	e.st_accepted++
 	return .accepted
@@ -657,9 +877,12 @@ fn (mut e WindowEngine) accept_sliding(key u64, ts_ns i64, value f64) !AcceptSta
 		_ = checked_add_i64(sp.end_ns, lateness)!
 		if e.has_wm && is_window_sealed(sp.end_ns, lateness, e.wm_ns) {
 			sealed_count++
+			e.scratch_slots[i] = -2
 		} else {
 			open_count++
-			if e.find_window(key, sp) < 0 {
+			found := e.find_window(key, sp)
+			e.scratch_slots[i] = found
+			if found < 0 {
 				new_needed++
 			}
 		}
@@ -681,11 +904,7 @@ fn (mut e WindowEngine) accept_sliding(key u64, ts_ns i64, value f64) !AcceptSta
 	}
 	// Preflight stats update on every existing open pane before mutating any pane.
 	for i := 0; i < n; i++ {
-		sp := e.scratch_spans[i]
-		if e.has_wm && is_window_sealed(sp.end_ns, lateness, e.wm_ns) {
-			continue
-		}
-		idx := e.find_window(key, sp)
+		idx := e.scratch_slots[i]
 		if idx >= 0 {
 			mut probe := e.windows[idx].stats
 			probe.add(value)!
@@ -693,11 +912,10 @@ fn (mut e WindowEngine) accept_sliding(key u64, ts_ns i64, value f64) !AcceptSta
 	}
 	// Commit updates and new panes.
 	for i := 0; i < n; i++ {
-		sp := e.scratch_spans[i]
-		if e.has_wm && is_window_sealed(sp.end_ns, lateness, e.wm_ns) {
+		idx := e.scratch_slots[i]
+		if idx == -2 {
 			continue
 		}
-		idx := e.find_window(key, sp)
 		if idx >= 0 {
 			e.windows[idx].stats.add(value)!
 			e.windows[idx].dirty = true
@@ -711,10 +929,12 @@ fn (mut e WindowEngine) accept_sliding(key u64, ts_ns i64, value f64) !AcceptSta
 			e.windows[free_idx] = ActiveWindow{
 				used:  true
 				key:   key
-				span:  sp
+				span:  e.scratch_spans[i]
 				stats: st
 				dirty: true
 			}
+			e.alloc_slot_at(free_idx)
+			e.index_insert(free_idx)
 			e.active_count++
 		}
 	}
@@ -800,6 +1020,7 @@ fn (mut e WindowEngine) accept_session(key u64, ts_ns i64, value f64) !AcceptSta
 			stats:      merged_stats
 			dirty:      true
 		}
+		e.alloc_slot_at(free_idx)
 		e.active_count++
 		e.st_accepted++
 		return .accepted
@@ -814,6 +1035,7 @@ fn (mut e WindowEngine) accept_session(key u64, ts_ns i64, value f64) !AcceptSta
 		}
 		if e.windows[i].span.overlaps(prov) {
 			e.windows[i] = ActiveWindow{}
+			e.free_slot_at(i)
 			e.active_count--
 		}
 	}
@@ -886,6 +1108,7 @@ pub fn (mut e WindowEngine) accept_events_atomic(events []WindowEvent) !WindowBa
 		next_session_id:       e.next_session_id
 		active_count:          e.active_count
 		side_len:              e.side_len
+		free_hint:             e.free_hint
 		st_accepted:           e.st_accepted
 		st_late_dropped:       e.st_late_dropped
 		st_late_side_output:   e.st_late_side_output
@@ -895,6 +1118,12 @@ pub fn (mut e WindowEngine) accept_events_atomic(events []WindowEvent) !WindowBa
 		st_late_firings:       e.st_late_firings
 		st_windows_purged:     e.st_windows_purged
 		windows:               []ActiveWindow{len: e.windows.len, cap: e.windows.len}
+		free_bitmap:           []u64{len: e.free_bitmap.len, cap: e.free_bitmap.len}
+		hash_slots:            if e.hash_slots.len > 0 {
+			[]int{len: e.hash_slots.len, cap: e.hash_slots.len}
+		} else {
+			[]int{}
+		}
 		side_output:           if e.side_output.len > 0 {
 			[]LateEvent{len: e.side_output.len, cap: e.side_output.len}
 		} else {
@@ -905,6 +1134,11 @@ pub fn (mut e WindowEngine) accept_events_atomic(events []WindowEvent) !WindowBa
 		} else {
 			[]WindowSpan{}
 		}
+		scratch_slots:         if e.scratch_slots.len > 0 {
+			[]int{len: e.scratch_slots.len, cap: e.scratch_slots.len}
+		} else {
+			[]int{}
+		}
 	}
 	mut committed := false
 	defer {
@@ -914,6 +1148,12 @@ pub fn (mut e WindowEngine) accept_events_atomic(events []WindowEvent) !WindowBa
 	}
 	for i := 0; i < e.windows.len; i++ {
 		staged.windows[i] = e.windows[i]
+	}
+	for i := 0; i < e.free_bitmap.len; i++ {
+		staged.free_bitmap[i] = e.free_bitmap[i]
+	}
+	for i := 0; i < e.hash_slots.len; i++ {
+		staged.hash_slots[i] = e.hash_slots[i]
 	}
 	for i := 0; i < e.side_len; i++ {
 		staged.side_output[i] = e.side_output[i]
@@ -934,15 +1174,7 @@ pub fn (mut e WindowEngine) accept_events_atomic(events []WindowEvent) !WindowBa
 			.unset {}
 		}
 	}
-	if e.windows.cap > 0 {
-		unsafe { e.windows.free() }
-	}
-	if e.side_output.cap > 0 {
-		unsafe { e.side_output.free() }
-	}
-	if e.scratch_spans.cap > 0 {
-		unsafe { e.scratch_spans.free() }
-	}
+	e.free_buffers()
 	e = staged
 	committed = true
 	return WindowBatchAcceptReport{
@@ -1054,7 +1286,11 @@ pub fn (mut e WindowEngine) advance_watermark_ns(wm_ns i64) !WindowBatch {
 			}
 		}
 		if is_window_sealed(e.windows[i].span.end_ns, lateness, wm_ns) {
+			if e.cfg.kind != .session {
+				e.index_remove(e.windows[i].key, e.windows[i].span)
+			}
 			e.windows[i] = ActiveWindow{}
+			e.free_slot_at(i)
 			e.active_count--
 			e.st_windows_purged++
 		}
@@ -1095,10 +1331,12 @@ pub fn (mut e WindowEngine) flush_all() !WindowBatch {
 		}
 	}
 	sort_results_in_place(mut results)
+	mut purged_any := false
 	for i := 0; i < e.windows.len; i++ {
 		if !e.windows[i].used {
 			continue
 		}
+		purged_any = true
 		if e.windows[i].dirty {
 			e.st_windows_emitted++
 			if e.windows[i].is_late_firing {
@@ -1108,6 +1346,13 @@ pub fn (mut e WindowEngine) flush_all() !WindowBatch {
 		e.windows[i] = ActiveWindow{}
 		e.active_count--
 		e.st_windows_purged++
+	}
+	if purged_any {
+		for i := 0; i < e.hash_slots.len; i++ {
+			e.hash_slots[i] = -1
+		}
+		reset_free_bitmap(mut e.free_bitmap, e.cfg.max_active_windows)
+		e.free_hint = 0
 	}
 	return WindowBatch{
 		initialized: true
@@ -1178,10 +1423,15 @@ pub fn (e &WindowEngine) stats() WindowStats {
 	}
 }
 
-// destroy releases all owned WindowEngine buffers idempotently under -gc none.
-pub fn (mut e WindowEngine) destroy() {
+fn (mut e WindowEngine) free_buffers() {
 	if e.windows.cap > 0 {
 		unsafe { e.windows.free() }
+	}
+	if e.free_bitmap.cap > 0 {
+		unsafe { e.free_bitmap.free() }
+	}
+	if e.hash_slots.cap > 0 {
+		unsafe { e.hash_slots.free() }
 	}
 	if e.side_output.cap > 0 {
 		unsafe { e.side_output.free() }
@@ -1189,5 +1439,13 @@ pub fn (mut e WindowEngine) destroy() {
 	if e.scratch_spans.cap > 0 {
 		unsafe { e.scratch_spans.free() }
 	}
+	if e.scratch_slots.cap > 0 {
+		unsafe { e.scratch_slots.free() }
+	}
+}
+
+// destroy releases all owned WindowEngine buffers idempotently under -gc none.
+pub fn (mut e WindowEngine) destroy() {
+	e.free_buffers()
 	e = WindowEngine{}
 }

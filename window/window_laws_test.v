@@ -615,3 +615,990 @@ fn test_law_int_aggregate_scalar_oracle_and_overflow() {
 	assert a_ov.count() == 1 && a_ov.sum() == max_i64
 	assert b_ov.count() == 1 && b_ov.sum() == 1
 }
+
+// --- AC-44 Differential Oracle (plain linear scan, zero hash/bitmap) ---
+
+struct OracleWinSlot {
+mut:
+	used           bool
+	key            u64
+	span           WindowSpan
+	stats          StatsAggregate
+	dirty          bool
+	has_emitted    bool
+	is_late_firing bool
+}
+
+struct OracleWindowModel {
+	cfg WindowConfig
+mut:
+	has_wm                bool
+	wm_ns                 i64
+	active_count          int
+	side_output           []LateEvent
+	windows               []OracleWinSlot
+	st_accepted           u64
+	st_late_dropped       u64
+	st_late_side_output   u64
+	st_late_failed        u64
+	st_partial_late_panes u64
+	st_windows_emitted    u64
+	st_late_firings       u64
+	st_windows_purged     u64
+}
+
+fn new_oracle_window_model(cfg WindowConfig) OracleWindowModel {
+	return OracleWindowModel{
+		cfg:         cfg
+		windows:     []OracleWinSlot{len: cfg.max_active_windows, cap: cfg.max_active_windows}
+		side_output: []LateEvent{cap: if cfg.max_side_output > 0 { cfg.max_side_output } else { 1 }}
+	}
+}
+
+fn (mut m OracleWindowModel) destroy() {
+	if m.windows.cap > 0 {
+		unsafe { m.windows.free() }
+	}
+	if m.side_output.cap > 0 {
+		unsafe { m.side_output.free() }
+	}
+}
+
+fn oracle_clone_model(m OracleWindowModel) OracleWindowModel {
+	mut out := OracleWindowModel{
+		cfg:                   m.cfg
+		has_wm:                m.has_wm
+		wm_ns:                 m.wm_ns
+		active_count:          m.active_count
+		st_accepted:           m.st_accepted
+		st_late_dropped:       m.st_late_dropped
+		st_late_side_output:   m.st_late_side_output
+		st_late_failed:        m.st_late_failed
+		st_partial_late_panes: m.st_partial_late_panes
+		st_windows_emitted:    m.st_windows_emitted
+		st_late_firings:       m.st_late_firings
+		st_windows_purged:     m.st_windows_purged
+		windows:               []OracleWinSlot{len: m.windows.len, cap: m.windows.len}
+		side_output:           []LateEvent{cap: if m.cfg.max_side_output > 0 {
+			m.cfg.max_side_output
+		} else {
+			1
+		}}
+	}
+	for i := 0; i < m.windows.len; i++ {
+		out.windows[i] = m.windows[i]
+	}
+	for i := 0; i < m.side_output.len; i++ {
+		out.side_output << m.side_output[i]
+	}
+	return out
+}
+
+fn (m &OracleWindowModel) find_linear(key u64, sp WindowSpan) int {
+	for i := 0; i < m.windows.len; i++ {
+		if m.windows[i].used && m.windows[i].key == key && m.windows[i].span.equals(sp) {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (m &OracleWindowModel) free_linear() int {
+	for i := 0; i < m.windows.len; i++ {
+		if !m.windows[i].used {
+			return i
+		}
+	}
+	return -1
+}
+
+fn oracle_is_sealed(end_ns i64, allowed_lateness i64, wm_ns i64) bool {
+	if allowed_lateness > 0 && end_ns > max_i64 - allowed_lateness {
+		return false
+	}
+	return wm_ns >= end_ns + allowed_lateness
+}
+
+fn oracle_sort_results(mut a []WindowResult) {
+	for i := 0; i < a.len; i++ {
+		for j := i + 1; j < a.len; j++ {
+			x := a[i]
+			y := a[j]
+			swap := y.span.end_ns < x.span.end_ns
+				|| (y.span.end_ns == x.span.end_ns && y.span.start_ns < x.span.start_ns)
+				|| (y.span.end_ns == x.span.end_ns && y.span.start_ns == x.span.start_ns
+					&& y.key < x.key)
+			if swap {
+				a[i] = y
+				a[j] = x
+			}
+		}
+	}
+}
+
+fn (mut m OracleWindowModel) accept_ns(key u64, ts_ns i64, value f64) (AcceptStatus, int) {
+	lat := i64(m.cfg.allowed_lateness)
+	if m.cfg.kind == .tumbling {
+		sp := tumbling_span(ts_ns, i64(m.cfg.size), i64(m.cfg.offset)) or {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			return .unset, code
+		}
+		if m.has_wm && oracle_is_sealed(sp.end_ns, lat, m.wm_ns) {
+			return m.handle_late(key, ts_ns, value)
+		}
+		idx := m.find_linear(key, sp)
+		if idx >= 0 {
+			m.windows[idx].stats.add(value) or {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				return .unset, code
+			}
+			m.windows[idx].dirty = true
+			if m.windows[idx].has_emitted {
+				m.windows[idx].is_late_firing = true
+			}
+			m.st_accepted++
+			return .accepted, 0
+		}
+		fi := m.free_linear()
+		if fi < 0 {
+			return .unset, err_limit_exceeded
+		}
+		mut st := new_stats_aggregate(m.cfg.nan_policy) or {
+			errors.destroy_error(err)
+			return .unset, err_invalid_config
+		}
+		st.add(value) or {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			return .unset, code
+		}
+		m.windows[fi] = OracleWinSlot{
+			used:  true
+			key:   key
+			span:  sp
+			stats: st
+			dirty: true
+		}
+		m.active_count++
+		m.st_accepted++
+		return .accepted, 0
+	}
+	// Sliding
+	max_p := int(1 + (i64(m.cfg.size) - 1) / i64(m.cfg.slide))
+	mut spans := []WindowSpan{len: max_p, cap: max_p}
+	defer {
+		unsafe { spans.free() }
+	}
+	n := sliding_spans_into(ts_ns, i64(m.cfg.size), i64(m.cfg.slide), i64(m.cfg.offset), mut
+		spans) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		return .unset, code
+	}
+	mut sealed := 0
+	mut open := 0
+	mut needed := 0
+	for i := 0; i < n; i++ {
+		if m.has_wm && oracle_is_sealed(spans[i].end_ns, lat, m.wm_ns) {
+			sealed++
+		} else {
+			open++
+			if m.find_linear(key, spans[i]) < 0 {
+				needed++
+			}
+		}
+	}
+	if open == 0 {
+		return m.handle_late(key, ts_ns, value)
+	}
+	if sealed > 0 {
+		if m.cfg.late_policy == .fail {
+			m.st_late_failed++
+			return .unset, err_late_data
+		}
+		if m.cfg.late_policy == .side_output && m.side_output.len >= m.cfg.max_side_output {
+			return .unset, err_limit_exceeded
+		}
+	}
+	if needed > m.cfg.max_active_windows - m.active_count {
+		return .unset, err_limit_exceeded
+	}
+	for i := 0; i < n; i++ {
+		if m.has_wm && oracle_is_sealed(spans[i].end_ns, lat, m.wm_ns) {
+			continue
+		}
+		idx := m.find_linear(key, spans[i])
+		if idx >= 0 {
+			m.windows[idx].stats.add(value) or {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				return .unset, code
+			}
+			m.windows[idx].dirty = true
+			if m.windows[idx].has_emitted {
+				m.windows[idx].is_late_firing = true
+			}
+		} else {
+			fi := m.free_linear()
+			mut st := new_stats_aggregate(m.cfg.nan_policy) or {
+				errors.destroy_error(err)
+				return .unset, err_invalid_config
+			}
+			st.add(value) or {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				return .unset, code
+			}
+			m.windows[fi] = OracleWinSlot{
+				used:  true
+				key:   key
+				span:  spans[i]
+				stats: st
+				dirty: true
+			}
+			m.active_count++
+		}
+	}
+	if sealed > 0 {
+		if m.cfg.late_policy == .side_output {
+			m.side_output << LateEvent{
+				key:      key
+				event_ns: ts_ns
+				value:    value
+			}
+			m.st_late_side_output++
+		}
+		m.st_partial_late_panes += u64(sealed)
+	}
+	m.st_accepted++
+	return .accepted, 0
+}
+
+fn (mut m OracleWindowModel) handle_late(key u64, ts_ns i64, value f64) (AcceptStatus, int) {
+	match m.cfg.late_policy {
+		.drop {
+			m.st_late_dropped++
+			return .late_dropped, 0
+		}
+		.side_output {
+			if m.side_output.len >= m.cfg.max_side_output {
+				return .unset, err_limit_exceeded
+			}
+			m.side_output << LateEvent{
+				key:      key
+				event_ns: ts_ns
+				value:    value
+			}
+			m.st_late_side_output++
+			return .late_side_output, 0
+		}
+		.fail {
+			m.st_late_failed++
+			return .unset, err_late_data
+		}
+		.unset {
+			return .unset, err_invalid_config
+		}
+	}
+}
+
+fn (mut m OracleWindowModel) advance_wm(wm_ns i64) []WindowResult {
+	mut out := []WindowResult{cap: m.active_count + 1}
+	for i := 0; i < m.windows.len; i++ {
+		if m.windows[i].used && m.windows[i].dirty && wm_ns >= m.windows[i].span.end_ns {
+			out << WindowResult{
+				key:            m.windows[i].key
+				span:           m.windows[i].span
+				stats:          m.windows[i].stats
+				is_late_firing: m.windows[i].is_late_firing
+			}
+		}
+	}
+	oracle_sort_results(mut out)
+	m.wm_ns = wm_ns
+	m.has_wm = true
+	lat := i64(m.cfg.allowed_lateness)
+	for i := 0; i < m.windows.len; i++ {
+		if !m.windows[i].used {
+			continue
+		}
+		if m.windows[i].dirty && wm_ns >= m.windows[i].span.end_ns {
+			m.windows[i].dirty = false
+			m.windows[i].has_emitted = true
+			m.st_windows_emitted++
+			if m.windows[i].is_late_firing {
+				m.st_late_firings++
+				m.windows[i].is_late_firing = false
+			}
+		}
+		if oracle_is_sealed(m.windows[i].span.end_ns, lat, wm_ns) {
+			m.windows[i] = OracleWinSlot{}
+			m.active_count--
+			m.st_windows_purged++
+		}
+	}
+	return out
+}
+
+fn (mut m OracleWindowModel) flush_all() []WindowResult {
+	mut out := []WindowResult{cap: m.active_count + 1}
+	for i := 0; i < m.windows.len; i++ {
+		if !m.windows[i].used {
+			continue
+		}
+		if m.windows[i].dirty {
+			out << WindowResult{
+				key:            m.windows[i].key
+				span:           m.windows[i].span
+				stats:          m.windows[i].stats
+				is_late_firing: m.windows[i].is_late_firing
+			}
+			m.st_windows_emitted++
+			if m.windows[i].is_late_firing {
+				m.st_late_firings++
+			}
+		}
+		m.windows[i] = OracleWinSlot{}
+		m.active_count--
+		m.st_windows_purged++
+	}
+	oracle_sort_results(mut out)
+	return out
+}
+
+fn (oracle &OracleWindowModel) assert_parity(active_cnt int, side_cnt int, st WindowStats) {
+	assert active_cnt == oracle.active_count
+	assert side_cnt == oracle.side_output.len
+	assert st.accepted == oracle.st_accepted
+	assert st.late_dropped == oracle.st_late_dropped
+	assert st.late_side_output == oracle.st_late_side_output
+	assert st.late_failed == oracle.st_late_failed
+	assert st.partial_late_panes == oracle.st_partial_late_panes
+	assert st.windows_emitted == oracle.st_windows_emitted
+	assert st.late_firings == oracle.st_late_firings
+	assert st.windows_purged == oracle.st_windows_purged
+}
+
+fn test_law_ac44_window_engine_differential_oracle() {
+	mut rng := Prng{
+		s: 0x4b44_2026_1215_0044
+	}
+	configs := [
+		WindowConfig{
+			kind:               .tumbling
+			clock_domain:       .event_time
+			late_policy:        .drop
+			nan_policy:         .reject
+			size:               100 * time.nanosecond
+			allowed_lateness:   50 * time.nanosecond
+			max_active_windows: 65
+		},
+		WindowConfig{
+			kind:               .tumbling
+			clock_domain:       .event_time
+			late_policy:        .side_output
+			nan_policy:         .reject
+			size:               100 * time.nanosecond
+			allowed_lateness:   0
+			max_active_windows: 16
+			max_side_output:    12
+		},
+		WindowConfig{
+			kind:               .sliding
+			clock_domain:       .event_time
+			late_policy:        .side_output
+			nan_policy:         .reject
+			size:               300 * time.nanosecond
+			slide:              100 * time.nanosecond
+			allowed_lateness:   50 * time.nanosecond
+			max_active_windows: 64
+			max_side_output:    20
+		},
+		WindowConfig{
+			kind:               .sliding
+			clock_domain:       .event_time
+			late_policy:        .fail
+			nan_policy:         .reject
+			size:               200 * time.nanosecond
+			slide:              100 * time.nanosecond
+			allowed_lateness:   0
+			max_active_windows: 20
+		},
+	]!
+	for cfg in configs {
+		mut eng := new_window_engine(cfg) or {
+			assert false
+			return
+		}
+		mut oracle := new_oracle_window_model(cfg)
+		mut wm := i64(0)
+		for step := 0; step < 300; step++ {
+			op := rng.next() % 10
+			if op == 0 {
+				// Advance watermark
+				wm += i64(rng.next() % 150)
+				mut got := eng.advance_watermark_ns(wm) or {
+					eng.destroy()
+					oracle.destroy()
+					assert false
+					return
+				}
+				exp := oracle.advance_wm(wm)
+				assert got.len() == exp.len
+				for i := 0; i < exp.len; i++ {
+					gr := got.at(i) or {
+						got.destroy()
+						unsafe { exp.free() }
+						eng.destroy()
+						oracle.destroy()
+						assert false
+						return
+					}
+					assert gr.key == exp[i].key
+					assert gr.span.equals(exp[i].span)
+					assert gr.stats.count() == exp[i].stats.count()
+					assert gr.is_late_firing == exp[i].is_late_firing
+					assert math.abs((gr.stats.sum() or { 0.0 }) - (exp[i].stats.sum() or { 0.0 })) < 1e-9
+				}
+				got.destroy()
+				unsafe { exp.free() }
+			} else if op == 1 {
+				// Atomic batch of 3 events (may succeed or rollback atomically)
+				mut batch_evs := []WindowEvent{len: 3, cap: 3}
+				for j := 0; j < 3; j++ {
+					batch_evs[j] = WindowEvent{
+						key:      (rng.next() % 24) + 1
+						event_ns: wm + i64(rng.next() % 400) - 180
+						value:    f64((step + j) % 50)
+					}
+				}
+				mut staged := oracle_clone_model(oracle)
+				mut oracle_err := 0
+				for ev in batch_evs {
+					_, c := staged.accept_ns(ev.key, ev.event_ns, ev.value)
+					if c != 0 {
+						oracle_err = c
+						break
+					}
+				}
+				if _ := eng.accept_events_atomic(batch_evs) {
+					assert oracle_err == 0
+					oracle.destroy()
+					oracle = staged
+				} else {
+					got_code := errors.code_of(err)
+					errors.destroy_error(err)
+					assert got_code == oracle_err
+					staged.destroy()
+				}
+				unsafe { batch_evs.free() }
+			} else if op == 2 && cfg.late_policy == .side_output {
+				// Drain side output
+				mut sb := eng.drain_side_output() or {
+					eng.destroy()
+					oracle.destroy()
+					assert false
+					return
+				}
+				assert sb.len() == oracle.side_output.len
+				for i := 0; i < oracle.side_output.len; i++ {
+					sev := sb.at(i) or {
+						sb.destroy()
+						eng.destroy()
+						oracle.destroy()
+						assert false
+						return
+					}
+					assert sev.key == oracle.side_output[i].key
+					assert sev.event_ns == oracle.side_output[i].event_ns
+					assert sev.value == oracle.side_output[i].value
+				}
+				sb.destroy()
+				oracle.side_output.clear()
+			} else {
+				// Single event accept_ns
+				key := (rng.next() % 30) + 1
+				ts := wm + i64(rng.next() % 400) - 180
+				val := f64(int(rng.next() % 200) - 100)
+				exp_st, exp_code := oracle.accept_ns(key, ts, val)
+				if got_st := eng.accept_ns(key, ts, val) {
+					assert exp_code == 0 && got_st == exp_st
+				} else {
+					got_code := errors.code_of(err)
+					errors.destroy_error(err)
+					assert got_code == exp_code
+				}
+			}
+			oracle.assert_parity(eng.active_window_count(), eng.side_output_count(), eng.stats())
+		}
+		// Compare every surviving dirty window on final flush_all().
+		mut got_final := eng.flush_all() or {
+			eng.destroy()
+			oracle.destroy()
+			assert false
+			return
+		}
+		exp_final := oracle.flush_all()
+		assert got_final.len() == exp_final.len
+		for i := 0; i < exp_final.len; i++ {
+			gr := got_final.at(i) or {
+				got_final.destroy()
+				unsafe { exp_final.free() }
+				eng.destroy()
+				oracle.destroy()
+				assert false
+				return
+			}
+			assert gr.key == exp_final[i].key
+			assert gr.span.equals(exp_final[i].span)
+			assert gr.stats.count() == exp_final[i].stats.count()
+			assert gr.is_late_firing == exp_final[i].is_late_firing
+			assert math.abs((gr.stats.sum() or { 0.0 }) - (exp_final[i].stats.sum() or { 0.0 })) < 1e-9
+		}
+		got_final.destroy()
+		unsafe { exp_final.free() }
+		oracle.assert_parity(eng.active_window_count(), eng.side_output_count(), eng.stats())
+		eng.destroy()
+		oracle.destroy()
+	}
+}
+
+// --- AC-45 Differential Oracle (extreme bounds + non-power-of-two partition counts) ---
+
+fn test_law_ac45_watermark_tree_differential_oracle_extremes() {
+	mut rng := Prng{
+		s: 0x4b45_2026_1215_0045
+	}
+	counts := [1, 2, 3, 5, 7, 16, 63, 64, 65]!
+	extremes := [min_i64, min_i64 + 1, i64(-1), i64(0), i64(1), max_i64 - 1, max_i64]!
+	for n_src in counts {
+		mut wt := new_watermark_tracker(WatermarkConfig{
+			source_count:         n_src
+			max_out_of_orderness: 0
+			order_policy:         .clamp_monotonic
+		}) or {
+			assert false
+			return
+		}
+		mut o_wm := []i64{len: n_src, cap: n_src}
+		mut o_has := []bool{len: n_src, cap: n_src}
+		mut o_idle := []bool{len: n_src, cap: n_src}
+		mut o_ghas := false
+		mut o_gval := i64(0)
+
+		// Phase 1: missing-watermark phase until the last active source observes.
+		for s := 0; s < n_src; s++ {
+			init_val := if s == 0 {
+				min_i64
+			} else if s == n_src - 1 {
+				i64(0)
+			} else {
+				i64(-10_000) + i64(s) * 10
+			}
+			r_init := wt.observe_ns(s, init_val) or {
+				assert false
+				return
+			}
+			o_wm[s] = init_val
+			o_has[s] = true
+			if s < n_src - 1 {
+				assert !r_init.valid
+				if _ := wt.current() {
+					assert false
+				}
+			} else {
+				o_ghas = true
+				o_gval = min_i64
+				assert r_init.valid && r_init.watermark_ns == min_i64
+			}
+		}
+
+		// Phase 2: randomized churn including min_i64/0/max_i64 and idle/active toggles.
+		mut valid_obs := 0
+		mut global_advances := 0
+		for step := 0; step < 300; step++ {
+			op := rng.next() % 6
+			src := int(rng.next() % u64(n_src))
+			if op == 0 {
+				idle := (rng.next() & 1) == 0
+				_ = wt.set_source_idle(src, idle) or {
+					assert false
+					return
+				}
+				o_idle[src] = idle
+			} else {
+				// Periodically advance the current minimum source so global watermark genuinely moves even for P=65.
+				mut target_src := src
+				mut val := if (rng.next() % 4) == 0 {
+					extremes[int(rng.next() % u64(extremes.len))]
+				} else {
+					i64(rng.next() % 100_000) - 50_000
+				}
+				if step % 15 == 0 {
+					mut min_idx := -1
+					for i := 0; i < n_src; i++ {
+						if !o_idle[i] && (min_idx < 0 || o_wm[i] < o_wm[min_idx]) {
+							min_idx = i
+						}
+					}
+					if min_idx >= 0 {
+						target_src = min_idx
+						val = if o_wm[min_idx] < i64(500_000) {
+							o_wm[min_idx] + 1000
+						} else {
+							max_i64
+						}
+					}
+				}
+				if op == 1 {
+					_ = wt.advance_source_ns(target_src, val) or {
+						assert false
+						return
+					}
+				} else {
+					_ = wt.observe_ns(target_src, val) or {
+						assert false
+						return
+					}
+				}
+				o_idle[target_src] = false
+				if !o_has[target_src] || val > o_wm[target_src] {
+					o_wm[target_src] = val
+					o_has[target_src] = true
+				}
+				sr := wt.source_reading(target_src) or {
+					assert false
+					return
+				}
+				assert sr.valid == o_has[target_src] && sr.watermark_ns == o_wm[target_src]
+			}
+			// Independent linear oracle recomputation
+			mut act := 0
+			mut all_have := true
+			mut min_w := i64(0)
+			mut first := true
+			for i := 0; i < n_src; i++ {
+				if o_idle[i] {
+					continue
+				}
+				act++
+				if !o_has[i] {
+					all_have = false
+					break
+				}
+				if first || o_wm[i] < min_w {
+					min_w = o_wm[i]
+					first = false
+				}
+			}
+			if act > 0 && all_have {
+				if !o_ghas || min_w > o_gval {
+					if o_ghas && min_w > o_gval {
+						global_advances++
+					}
+					o_gval = min_w
+					o_ghas = true
+				}
+			}
+			assert o_ghas
+			got := wt.current() or {
+				assert false
+				return
+			}
+			assert got == o_gval
+			valid_obs++
+		}
+		assert valid_obs == 300
+		assert global_advances >= 2
+		unsafe {
+			o_wm.free()
+			o_has.free()
+			o_idle.free()
+		}
+		wt.destroy()
+	}
+}
+
+// --- AC-46 Differential Oracle (non-commutative modular 2x2 matrices + affine + min/max) ---
+
+const law_mod = u64(1_000_000_007)
+
+struct LawMat2 {
+	a00 u64
+	a01 u64
+	a10 u64
+	a11 u64
+}
+
+fn law_mat2_mul(l LawMat2, r LawMat2) LawMat2 {
+	return LawMat2{
+		a00: (l.a00 * r.a00 + l.a01 * r.a10) % law_mod
+		a01: (l.a00 * r.a01 + l.a01 * r.a11) % law_mod
+		a10: (l.a10 * r.a00 + l.a11 * r.a10) % law_mod
+		a11: (l.a10 * r.a01 + l.a11 * r.a11) % law_mod
+	}
+}
+
+// Affine transform f(x) = (a*x + b) mod law_mod; non-commutative composition (l ⊗ r)(x) = l(r(x)).
+struct LawAffine {
+	a u64
+	b u64
+}
+
+fn law_affine_compose(l LawAffine, r LawAffine) LawAffine {
+	return LawAffine{
+		a: (l.a * r.a) % law_mod
+		b: (l.a * r.b + l.b) % law_mod
+	}
+}
+
+fn law_min_i64(a i64, b i64) i64 {
+	return if a <= b { a } else { b }
+}
+
+fn law_max_i64(a i64, b i64) i64 {
+	return if a >= b { a } else { b }
+}
+
+fn test_law_ac46_swag_noncommutative_differential_oracle() {
+	mut rng := Prng{
+		s: 0x4b46_2026_1215_0046
+	}
+	caps := [1, 2, 3, 7, 16, 64]!
+	for cap in caps {
+		// 1. Exact non-commutative 2x2 matrix monoid over Z / law_mod Z
+		mut sw_m := new_swag[LawMat2](SwagConfig{ capacity: cap }, law_mat2_mul) or {
+			assert false
+			return
+		}
+		mut q_m := []LawMat2{cap: cap + 1}
+		for _ in 0 .. 300 {
+			op := rng.next() % 10
+			if op == 0 {
+				sw_m.clear()
+				q_m.clear()
+			} else if op < 6 {
+				// Push
+				m := LawMat2{
+					a00: (rng.next() % 1000) + 1
+					a01: rng.next() % 1000
+					a10: rng.next() % 1000
+					a11: (rng.next() % 1000) + 1
+				}
+				if q_m.len >= cap {
+					if _ := sw_m.push(m) {
+						assert false
+					} else {
+						code := errors.code_of(err)
+						errors.destroy_error(err)
+						assert code == err_limit_exceeded
+					}
+				} else {
+					sw_m.push(m) or {
+						assert false
+						return
+					}
+					q_m << m
+				}
+			} else {
+				// Pop
+				if q_m.len == 0 {
+					if _ := sw_m.pop() {
+						assert false
+					} else {
+						code := errors.code_of(err)
+						errors.destroy_error(err)
+						assert code == err_empty_window
+					}
+				} else {
+					got := sw_m.pop() or {
+						assert false
+						return
+					}
+					exp_pop := q_m[0]
+					assert got == exp_pop
+					for j := 1; j < q_m.len; j++ {
+						q_m[j - 1] = q_m[j]
+					}
+					q_m.pop()
+				}
+			}
+			// Verify exact len/empty/full and left-to-right linear fold oracle!
+			assert sw_m.len() == q_m.len
+			assert sw_m.is_empty() == (q_m.len == 0)
+			assert sw_m.is_full() == (q_m.len == cap)
+			if q_m.len == 0 {
+				if _ := sw_m.query() {
+					assert false
+				} else {
+					code := errors.code_of(err)
+					errors.destroy_error(err)
+					assert code == err_empty_window
+				}
+			} else {
+				mut exp_agg := q_m[0]
+				for j := 1; j < q_m.len; j++ {
+					exp_agg = law_mat2_mul(exp_agg, q_m[j])
+				}
+				got_agg := sw_m.query() or {
+					assert false
+					return
+				}
+				assert got_agg == exp_agg
+			}
+		}
+		unsafe { q_m.free() }
+		sw_m.destroy()
+
+		// 2. Non-commutative affine composition + non-invertible min/max
+		mut sw_af := new_swag[LawAffine](SwagConfig{ capacity: cap }, law_affine_compose) or {
+			assert false
+			return
+		}
+		mut sw_mn := new_swag[i64](SwagConfig{ capacity: cap }, law_min_i64) or {
+			sw_af.destroy()
+			assert false
+			return
+		}
+		mut sw_mx := new_swag[i64](SwagConfig{ capacity: cap }, law_max_i64) or {
+			sw_af.destroy()
+			sw_mn.destroy()
+			assert false
+			return
+		}
+		mut q_af := []LawAffine{cap: cap + 1}
+		mut q_i := []i64{cap: cap + 1}
+		for _ in 0 .. 180 {
+			if q_i.len == cap {
+				_ = sw_af.pop() or {
+					assert false
+					return
+				}
+				_ = sw_mn.pop() or {
+					assert false
+					return
+				}
+				_ = sw_mx.pop() or {
+					assert false
+					return
+				}
+				for j := 1; j < q_i.len; j++ {
+					q_af[j - 1] = q_af[j]
+					q_i[j - 1] = q_i[j]
+				}
+				q_af.pop()
+				q_i.pop()
+			}
+			af := LawAffine{
+				a: (rng.next() % 500) + 1
+				b: rng.next() % 500
+			}
+			iv := i64(rng.next() % 100_000) - 50_000
+			sw_af.push(af) or {
+				assert false
+				return
+			}
+			sw_mn.push(iv) or {
+				assert false
+				return
+			}
+			sw_mx.push(iv) or {
+				assert false
+				return
+			}
+			q_af << af
+			q_i << iv
+
+			mut exp_af := q_af[0]
+			mut exp_mn := q_i[0]
+			mut exp_mx := q_i[0]
+			for j := 1; j < q_i.len; j++ {
+				exp_af = law_affine_compose(exp_af, q_af[j])
+				exp_mn = law_min_i64(exp_mn, q_i[j])
+				exp_mx = law_max_i64(exp_mx, q_i[j])
+			}
+			assert (sw_af.query() or { LawAffine{} }) == exp_af
+			assert (sw_mn.query() or { 0 }) == exp_mn
+			assert (sw_mx.query() or { 0 }) == exp_mx
+		}
+		unsafe {
+			q_af.free()
+			q_i.free()
+		}
+		sw_af.destroy()
+		sw_mn.destroy()
+		sw_mx.destroy()
+	}
+}
+
+struct CountedMin {
+	val     i64
+	counter &u64 = unsafe { nil }
+}
+
+fn counted_min_combine(l CountedMin, r CountedMin) CountedMin {
+	if l.counter != unsafe { nil } {
+		unsafe {
+			*l.counter = *l.counter + 1
+		}
+	}
+	return if l.val <= r.val { l } else { r }
+}
+
+fn test_law_ac46_swag_amortized_combine_bound() {
+	mut rng := Prng{
+		s: 0x4b46_2026_1215_9999
+	}
+	widths := [1, 2, 7, 64]!
+	step_counts := [5, 2000]!
+	for w in widths {
+		for steps in step_counts {
+			mut total_combines := u64(0)
+			mut sw := new_swag[CountedMin](SwagConfig{ capacity: w }, counted_min_combine) or {
+				assert false
+				return
+			}
+			// Charge initial fill + sliding cycles together (exact amortized bound from empty).
+			for _ in 0 .. w {
+				sw.push(CountedMin{
+					val:     i64(rng.next() % 100_000)
+					counter: &total_combines
+				}) or {
+					sw.destroy()
+					assert false
+					return
+				}
+			}
+			after_fill := total_combines
+			for _ in 0 .. steps {
+				_ = sw.pop() or {
+					sw.destroy()
+					assert false
+					return
+				}
+				sw.push(CountedMin{
+					val:     i64(rng.next() % 100_000)
+					counter: &total_combines
+				}) or {
+					sw.destroy()
+					assert false
+					return
+				}
+				_ = sw.query() or {
+					sw.destroy()
+					assert false
+					return
+				}
+			}
+			// From empty: each pushed element contributes at most 1 push combine + 1 transfer combine,
+			// and each query contributes at most 1 combine -> total <= 2*(w + steps) + steps.
+			assert total_combines <= u64(2 * w + 3 * steps)
+			// Over the post-fill suffix alone: at most w transfer combines from the pre-filled back stack
+			// plus 3 combines per sliding cycle -> <= w + 3 * steps.
+			assert (total_combines - after_fill) <= u64(w + 3 * steps)
+			sw.destroy()
+		}
+	}
+}
