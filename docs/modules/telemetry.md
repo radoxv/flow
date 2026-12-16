@@ -38,7 +38,35 @@
    `SpoolCursor` replay bound to both `open_instance_id` and compaction
    generation (skipping snapshot markers, mapping compaction or close/reopen
    invalidation to `err_cursor_invalidated`), and `tasks.byteio` export.
-5. **Unit-Normalized Window Aggregation (`TelemetryWindow`):** requires
+5. **Versioned Gorilla v2 Time-Series Block Compression (`TSGB` v2 & `TSMB` v2):**
+   - Low-level bit-exact `TSGB` v2 codec (`encode_gorilla_block*`,
+     `decode_gorilla_block*`, `inspect_gorilla_block`, `seek_gorilla_index_into`,
+     `seek_gorilla_timestamp_into`): delta-of-delta `i64` timestamps with
+     checked overflow escapes (supporting full `min_i64..max_i64`), XOR
+     leading/trailing-zero `u64` IEEE-754 float compression (strictly preserving
+     bit-for-bit `math.f64_bits` across `-0.0`, `+0.0`, subnormals, `+/-Inf`,
+     and arbitrary NaN payloads), periodic byte-aligned restart points for
+     `O(1)` index seek and `O(log R)` monotonic timestamp seek, Castagnoli
+     CRC32C verification via `storage.pages`, and automatic `.raw` fallback on
+     incompressible blocks under `GorillaFallbackPolicy.auto_raw`.
+   - `TSMB` v2 sample block encoding & `TelemetrySpool` v2 integration
+     (`EncodedSampleBlock`, `encode_sample_block_v2`, `decode_sample_block`,
+     `SpoolBlockConfig`, `min_block_spool_bytes`, `open_block_spool_*`,
+     `TelemetrySpool.append_block`): compresses validated finite `Sample`
+     batches normalized to `canonical_unit` with lossless civil timestamp
+     metadata and 100% backward-compatible `TSMP` v1 decoding.
+     `decode_sample_block` and `TelemetrySpool` preserve the strict
+     finite-value contract (`!math.is_finite` fails closed with
+     `err_corrupt_spool` `50211`). `SpoolStats` accounts uniformly in journal
+     records (`offered == appended + filtered_quality + dropped_newest +
+     rejected_full` holds for both `append` and `append_block`), and
+     `SpoolCursor` transparently replays mixed v1 `TSMP` + v2 `TSMB` journals
+     with explicit `SpooledSample.record_complete` boundaries (call
+     `ack_up_to(journal_seq)` only once `record_complete == true`), immediate
+     `ack_up_to` suppression on buffered blocks, error-atomic wrong-spool
+     checks, and compaction-generation invalidation (`err_cursor_invalidated`
+     `50216`).
+6. **Unit-Normalized Window Aggregation (`TelemetryWindow`):** requires
    `window_config.clock_domain == .event_time`, keys windows by composite
    `(sensor_id, channel_id)` (never mixing distinct channels of the same
    sensor, and never interning dropped-only keys), validates samples, enforces
@@ -84,12 +112,51 @@
 | `6` | 2 | `reserved` | `0` |
 | `8` | 8 | `floor_seq` | earliest retained logical `storage.journal` seq (`>= 1`; records `< floor_seq` ignored on recovery) |
 | `16` | 8 | `acked_seq` | highest acknowledged `storage.journal` record sequence |
-| `24` | 8 | `dropped_oldest` | cumulative samples evicted under `.drop_oldest` |
-| `32` | 8 | `dropped_newest` | cumulative samples dropped under `.drop_newest` (persisted at compaction) |
-| `40` | 8 | `acked_compacted` | cumulative acknowledged samples reclaimed by `compact_acked()` |
+| `24` | 8 | `dropped_oldest` | cumulative records (samples in v1, blocks in v2) evicted under `.drop_oldest` |
+| `32` | 8 | `dropped_newest` | cumulative records dropped under `.drop_newest` (persisted at compaction) |
+| `40` | 8 | `acked_compacted` | cumulative acknowledged records reclaimed by `compact_acked()` |
 | `48` | 8 | `dim` | canonical unit 8 `i8` exponents (validated bit-exact on reopen) |
 | `56` | 8 | `unit_scale_bits` | canonical unit scale bits (validated bit-exact on reopen) |
 | `64` | 8 | `unit_offset_bits` | canonical unit offset bits (validated bit-exact on reopen) |
+
+### `TSGB` v2 Gorilla Time-Series Block Format (44-Byte Header + Payload)
+| Offset | Size | Field | Invariant |
+|---|---|---|---|
+| `0` | 4 | `magic` | `'TSGB'` |
+| `4` | 2 | `version` | `u16(2)` |
+| `6` | 1 | `encoding` | `1 = gorilla`, `2 = raw` |
+| `7` | 1 | `flags` | bit `0 = monotonic_ts`; bits `1..7` must be `0` |
+| `8` | 4 | `count` | `1 .. max_gorilla_block_samples` |
+| `12` | 2 | `restart_interval` | `1 .. max_gorilla_restart_interval` (`4096`) |
+| `14` | 2 | `restart_count` | `0` for `.raw`; `ceil(count / restart_interval)` for `.gorilla` |
+| `16` | 4 | `payload_bytes` | exact byte length after 44B header (`count * 16` for `.raw`) |
+| `20` | 4 | `crc32c` | Castagnoli CRC32C over `[0..20]` + `[24..total_len]` |
+| `24` | 8 | `first_ts_ns` | `timestamps_ns[0]` |
+| `32` | 8 | `last_ts_ns` | `timestamps_ns[count - 1]` |
+| `40` | 4 | `reserved` | `0` |
+
+Under `.gorilla`, payload begins with `restart_count * 16` bytes of restart
+entries `(seg_rel_byte_offset u32, seg_bit_len u32, seg_first_ts_ns i64)`
+followed by byte-aligned segments (`val_0_bits u64` + delta-of-delta/XOR
+bitstream with checked `i64` overflow escape tag `11111` + raw 64-bit `ts`).
+
+### `TSMB` v2 Compressed Sample Block Payload (48-Byte Header + Body)
+| Offset | Size | Field | Invariant |
+|---|---|---|---|
+| `0` | 4 | `magic` | `'TSMB'` |
+| `4` | 2 | `version` | `u16(2)` |
+| `6` | 1 | `flags` | bit `0 = uniform_meta`, bit `1 = unit_stride_seq`; bits `2..7` must be `0` |
+| `7` | 1 | `reserved` | `0` |
+| `8` | 4 | `sample_count` | `1 .. max_gorilla_block_samples` |
+| `12` | 4 | `spool_max_records` | `0` standalone; positive matching `SpoolBlockConfig.max_records` in spool |
+| `16` | 24 | `canonical_unit` | 8 `i8` dims + 8B `scale` + 8B `offset` (bit-exact validated) |
+| `40` | 4 | `gorilla_bytes` | exact byte length of embedded `TSGB` v2 block |
+| `44` | 4 | `crc32c` | Castagnoli CRC32C over `[0..44]` + `[48..total_len]` |
+
+Body stores uniform (17B) or per-sample (`17 * N`B) sensor/channel/civil
+timestamp metadata, unit-stride (8B) or per-sample (`8 * N`B) sequences,
+2-bit packed qualities (`ceil(N / 4)`B with zero trailing pad bits), and the
+embedded `TSGB` v2 block (every decoded value strictly verified finite).
 
 ## 3. Error Codes (`50200..50299`)
 
@@ -125,6 +192,105 @@ pub const spool_meta_magic = [u8(`T`), `S`, `P`, `M`]!
 pub const spool_format_version = u16(1)
 pub const spool_sample_bytes = 80
 pub const spool_meta_bytes = 72
+pub const gorilla_block_magic = [u8(`T`), `S`, `G`, `B`]!
+pub const gorilla_format_version = u16(2)
+pub const gorilla_header_bytes = 44
+pub const gorilla_restart_entry_bytes = 16
+pub const max_gorilla_restart_interval = 4096
+pub const max_gorilla_block_samples = 1_048_576
+pub const spool_block_magic = [u8(`T`), `S`, `M`, `B`]!
+pub const spool_block_format_version = u16(2)
+pub const spool_block_header_bytes = 48
+
+pub enum GorillaEncoding { unset, gorilla, raw }
+pub enum GorillaFallbackPolicy { unset, auto_raw, force_gorilla, force_raw }
+
+pub struct GorillaConfig {
+pub:
+	restart_interval int
+	fallback_policy  GorillaFallbackPolicy
+}
+pub fn (c GorillaConfig) validate() !
+
+pub struct GorillaBlockHeader {
+pub:
+	version          u16
+	encoding         GorillaEncoding
+	monotonic_ts     bool
+	count            int
+	restart_interval int
+	restart_count    int
+	payload_bytes    int
+	crc32c           u32
+	first_ts_ns      i64
+	last_ts_ns       i64
+}
+pub struct GorillaEncodeResult {
+pub:
+	header        GorillaBlockHeader
+	bytes_written int
+}
+
+pub struct GorillaBlock { ... }
+pub fn (b &GorillaBlock) header() GorillaBlockHeader
+pub fn (b &GorillaBlock) len() int
+pub fn (b &GorillaBlock) bytes_view() !memory.View[u8]
+pub fn (b &GorillaBlock) copy_into(mut dst []u8) !int
+pub fn (mut b GorillaBlock) destroy()
+
+pub struct GorillaDecodedBlock { ... }
+pub fn (d &GorillaDecodedBlock) header() GorillaBlockHeader
+pub fn (d &GorillaDecodedBlock) len() int
+pub fn (d &GorillaDecodedBlock) timestamps_ns_view() !memory.View[i64]
+pub fn (d &GorillaDecodedBlock) values_view() !memory.View[f64]
+pub fn (mut d GorillaDecodedBlock) destroy()
+
+pub fn gorilla_raw_block_bytes(count int) !int
+pub fn gorilla_max_encoded_bytes(count int, cfg GorillaConfig) !int
+pub fn encode_gorilla_block(timestamps_ns []i64, values []f64, cfg GorillaConfig) !GorillaBlock
+pub fn encode_gorilla_block_into(timestamps_ns []i64, values []f64, cfg GorillaConfig, mut dst []u8) !GorillaEncodeResult
+pub fn inspect_gorilla_block(raw []u8) !GorillaBlockHeader
+pub fn decode_gorilla_block(raw []u8) !GorillaDecodedBlock
+pub fn decode_gorilla_block_into(raw []u8, mut out_ts []i64, mut out_vals []f64) !GorillaBlockHeader
+pub fn seek_gorilla_index_into(raw []u8, start_index int, mut out_ts []i64, mut out_vals []f64) !int
+pub fn seek_gorilla_timestamp_into(raw []u8, min_ts_ns i64, mut out_ts []i64, mut out_vals []f64) !int
+
+pub struct SampleBlock { ... }
+pub fn (b &SampleBlock) len() int
+pub fn (b &SampleBlock) at(index int) !Sample
+pub fn (mut b SampleBlock) destroy()
+
+pub struct EncodedSampleBlock { ... }
+pub fn (b &EncodedSampleBlock) sample_count() int
+pub fn (b &EncodedSampleBlock) len() int
+pub fn (b &EncodedSampleBlock) crc32c() u32
+pub fn (b &EncodedSampleBlock) gorilla_header() GorillaBlockHeader
+pub fn (b &EncodedSampleBlock) bytes_view() !memory.View[u8]
+pub fn (b &EncodedSampleBlock) copy_into(mut dst []u8) !int
+pub fn (mut b EncodedSampleBlock) destroy()
+
+pub fn encode_sample_block_v2(samples []Sample, canonical_unit units.Unit, cfg GorillaConfig) !EncodedSampleBlock
+pub fn decode_sample_block(raw []u8, expected_unit units.Unit) !SampleBlock
+
+pub fn min_block_spool_bytes(max_records int, max_block_bytes u64) !u64
+pub struct SpoolBlockConfig {
+pub:
+	max_records       int
+	max_block_samples int
+	max_block_bytes   u64
+	max_total_bytes   u64
+	canonical_unit    units.Unit
+	quality_policy    QualityPolicy
+	loss_policy       LossPolicy
+	durability        pages.DurabilityMode
+	recovery          journal.RecoveryMode
+	gorilla           GorillaConfig
+}
+pub fn (c SpoolBlockConfig) validate() !
+pub fn open_block_spool_memory(cfg SpoolBlockConfig) !TelemetrySpool
+pub fn open_block_spool_file(path string, cfg SpoolBlockConfig) !TelemetrySpool
+pub fn open_block_spool_memory_from_bytes(raw []u8, cfg SpoolBlockConfig) !TelemetrySpool
+pub fn (mut sp TelemetrySpool) append_block(samples []Sample) !SpoolMeta
 
 pub enum SampleQuality { unset, good, uncertain, bad }
 pub enum QualityPolicy { unset, accept_all, good_and_uncertain, good_only }
@@ -227,8 +393,9 @@ pub:
 }
 pub struct SpooledSample {
 pub:
-	journal_seq u64
-	sample      Sample
+	journal_seq     u64
+	sample          Sample
+	record_complete bool
 }
 
 pub struct SpoolCursor { ... }

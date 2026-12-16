@@ -4,6 +4,38 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.0
+
+- `flow.window`: add worst-case `O(1)` de-amortized sliding window aggregator
+  `DabaLite[T]` (`DabaLiteConfig`, `new_daba_lite`, `push`, `pop`, `query`,
+  `clear`, `destroy`) backed by two preallocated `memory.Buffer[T]` rings (33%
+  less storage than `Swag[T]`, `<= 1` combine/pop, `<= 2` combines/push, `<= 2`
+  combines/query worst-case, eliminating `O(W)` transfer spikes on full
+  windows).
+- `flow.window`: add bounded Finger B+-Tree Aggregator `Fiba[T]` (`FibaConfig`,
+  `FibaEntry[T]`, `new_fiba`, `insert`, `pop_oldest`, `evict_before`,
+  `evict_timestamp`, `peek_oldest`, `peek_newest`, `query`, `query_range`,
+  `clear`, `destroy`) with disjoint left/right finger spines and flat
+  preallocated pools for `O(log d)` out-of-order updates (`O(1)` amortized
+  in-order) and `O(1)` worst-case total aggregate queries over arbitrary
+  associative (including non-invertible and non-commutative) operators.
+- `flow.telemetry`: add versioned Gorilla v2 time-series block compression
+  (`TSGB` v2: `GorillaConfig`, `GorillaEncoding`, `GorillaFallbackPolicy`,
+  `encode_gorilla_block*`, `decode_gorilla_block*`, `inspect_gorilla_block`,
+  `seek_gorilla_index_into`, `seek_gorilla_timestamp_into`) with checked `i64`
+  delta-of-delta timestamp compression, bit-exact `u64` IEEE-754 XOR float
+  compression (preserving `-0.0`, `+/-Inf`, subnormals, and arbitrary NaN
+  payloads), periodic restart points with `O(1)`/`O(log R)` seek, CRC32C
+  integrity via `storage.pages`, and automatic raw fallback on incompressible
+  blocks.
+- `flow.telemetry`: add `TSMB` v2 compressed sample block encoding and
+  `TelemetrySpool` block integration (`SpoolBlockConfig`,
+  `min_block_spool_bytes`, `open_block_spool_*`, `append_block`,
+  `encode_sample_block_v2`, `decode_sample_block`) with 100% backward-compatible
+  legacy `TSMP` v1 decoding, unified `SpoolCursor` replay across mixed v1+v2
+  journals, lossless civil timestamp metadata, and strict finite-value
+  enforcement on `TelemetrySpool` decode.
+
 ## 0.2.0
 
 - `flow.window`: replace linear `O(W)` window lookup and free-slot scans in

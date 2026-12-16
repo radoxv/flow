@@ -126,8 +126,8 @@ offline telemetry spooling (verified leak-free under `-gc none` with `make lsan`
 | Module | Import | Summary |
 | :--- | :--- | :--- |
 | [Flow](docs/modules/flow.md) | `import flow` | Bounded `Channel[T]`, `Batch[T]`, pull/push pipelines (`SourceRef`, `StageRef`, `BatchSinkRef`), `storage.journal` `CheckpointStore` |
-| [Window](docs/modules/window.md) | `import flow.window` | Tumbling/sliding/session `WindowEngine` (hash-indexed with free-slot bitmap), min-tree `WatermarkTracker`, `ClockDomain`, `LatePolicy`, `StatsAggregate`/`IntAggregate`, Two-Stack `Swag[T]` |
-| [Telemetry](docs/modules/telemetry.md) | `import flow.telemetry` | Unit-checked `Sample`, columnar `SampleBatch`, `SensorRef`, offline `TelemetrySpool`, `TelemetryWindow` |
+| [Window](docs/modules/window.md) | `import flow.window` | Tumbling/sliding/session `WindowEngine` (hash-indexed with free-slot bitmap), min-tree `WatermarkTracker`, `ClockDomain`, `LatePolicy`, `StatsAggregate`/`IntAggregate`, Two-Stack `Swag[T]`, worst-case `O(1)` `DabaLite[T]`, out-of-order Finger B-Tree `Fiba[T]` |
+| [Telemetry](docs/modules/telemetry.md) | `import flow.telemetry` | Unit-checked `Sample`, columnar `SampleBatch`, `SensorRef`, offline `TelemetrySpool` (`TSMP` v1 + Gorilla `TSMB` v2), bit-exact Gorilla v2 time-series block codec (`TSGB`), `TelemetryWindow` |
 
 ## Scope & Limits
 
@@ -145,7 +145,7 @@ offline telemetry spooling (verified leak-free under `-gc none` with `make lsan`
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (3 contracts / 34
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (3 contracts / 41
 cases). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 

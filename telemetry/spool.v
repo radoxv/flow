@@ -64,8 +64,9 @@ pub:
 
 // validate verifies all SpoolConfig fields and byte headroom bounds.
 pub fn (c SpoolConfig) validate() ! {
-	if c.max_samples <= 0 || !c.canonical_unit.is_valid() || c.quality_policy == .unset
-		|| c.loss_policy == .unset || c.durability == .unset || c.recovery == .unset {
+	if c.max_samples <= 0 || u64(c.max_samples) > u64(max_u32) || !c.canonical_unit.is_valid()
+		|| c.quality_policy == .unset || c.loss_policy == .unset || c.durability == .unset
+		|| c.recovery == .unset {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid spool configuration')
 	}
 	min_bytes := min_spool_bytes(c.max_samples)!
@@ -98,10 +99,14 @@ pub:
 }
 
 // SpooledSample pairs a journal sequence number with its decoded Sample.
+// record_complete is true for every v1 TSMP single-sample record and for the
+// final sample of a v2 TSMB block; callers must call ack_up_to(journal_seq)
+// only after processing a sample with record_complete == true.
 pub struct SpooledSample {
 pub:
-	journal_seq u64
-	sample      Sample
+	journal_seq     u64
+	sample          Sample
+	record_complete bool
 }
 
 fn write_u16_le(mut dst []u8, off int, v u16) {
@@ -433,12 +438,17 @@ fn build_spool_journal_config(cfg SpoolConfig) journal.JournalConfig {
 	}
 }
 
-// SpoolCursor replays unacknowledged, uncompacted samples from a TelemetrySpool.
+// SpoolCursor replays unacknowledged, uncompacted samples from a TelemetrySpool
+// across both legacy v1 TSMP single-sample records and v2 TSMB compressed blocks.
 // Single owner; call destroy() idempotently under -gc none.
 pub struct SpoolCursor {
 mut:
 	inner            journal.ReplayCursor
 	open_instance_id u64
+	compaction_gen   u64
+	pending_block    SampleBlock
+	pending_idx      int
+	pending_seq      u64
 	initialized      bool
 }
 
@@ -446,7 +456,70 @@ fn next_spool_journal_record(ctx &bctx.Context, mut inner journal.ReplayCursor, 
 	return inner.next(ctx, mut j)
 }
 
+fn is_tsmb_payload(raw []u8) bool {
+	return raw.len >= 4 && raw[0] == spool_block_magic[0] && raw[1] == spool_block_magic[1]
+		&& raw[2] == spool_block_magic[2] && raw[3] == spool_block_magic[3]
+}
+
+fn decode_spool_record_into(raw []u8, rseq u64, canonical_unit units.Unit, max_samples int, max_block_samples int, mut out SpooledSample, mut pending_block SampleBlock) !int {
+	if is_tsmb_payload(raw) {
+		pending_block.destroy()
+		pending_block = decode_tsmb_block(raw, canonical_unit, true, max_samples, max_block_samples)!
+		first := pending_block.buf.at(0) or {
+			pending_block.destroy()
+			return map_mem_err(err)
+		}
+		is_last := pending_block.len() <= 1
+		out = SpooledSample{
+			journal_seq:     rseq
+			sample:          first
+			record_complete: is_last
+		}
+		if !is_last {
+			return 2
+		}
+		pending_block.destroy()
+		return 1
+	}
+	sample := decode_tsmp(raw, canonical_unit, max_samples)!
+	out = SpooledSample{
+		journal_seq:     rseq
+		sample:          sample
+		record_complete: true
+	}
+	return 1
+}
+
+fn validate_spool_record_payload(raw []u8, canonical_unit units.Unit, max_samples int, max_block_samples int) ! {
+	if is_tsmb_payload(raw) {
+		mut blk := decode_tsmb_block(raw, canonical_unit, true, max_samples, max_block_samples)!
+		blk.destroy()
+		return
+	}
+	_ = decode_tsmp(raw, canonical_unit, max_samples)!
+}
+
 fn (mut c SpoolCursor) step_once(ctx &bctx.Context, mut sp TelemetrySpool, mut out SpooledSample) !int {
+	if c.pending_idx < c.pending_block.len() {
+		if c.pending_seq < sp.floor_seq || c.pending_seq <= sp.acked_seq {
+			c.pending_block.destroy()
+			c.pending_idx = 0
+			return 1
+		}
+		s := c.pending_block.buf.at(c.pending_idx) or { return map_mem_err(err) }
+		c.pending_idx++
+		is_last := c.pending_idx >= c.pending_block.len()
+		if is_last {
+			c.pending_block.destroy()
+			c.pending_idx = 0
+		}
+		out = SpooledSample{
+			journal_seq:     c.pending_seq
+			sample:          s
+			record_complete: is_last
+		}
+		return 2
+	}
 	mut rec, has_more := next_spool_journal_record(ctx, mut c.inner, mut sp.j) or {
 		return map_spool_journal_err(err)
 	}
@@ -462,14 +535,15 @@ fn (mut c SpoolCursor) step_once(ctx &bctx.Context, mut sp TelemetrySpool, mut o
 		rec.destroy()
 		return 1
 	}
-	sample := decode_tsmp(rec.payload_view(), sp.cfg.canonical_unit, sp.cfg.max_samples) or {
+	mode := decode_spool_record_into(rec.payload_view(), rseq, sp.cfg.canonical_unit,
+		sp.cfg.max_samples, sp.max_block_samples, mut out, mut c.pending_block) or {
 		rec.destroy()
 		return err
 	}
 	rec.destroy()
-	out = SpooledSample{
-		journal_seq: rseq
-		sample:      sample
+	if mode == 2 {
+		c.pending_idx = 1
+		c.pending_seq = rseq
 	}
 	return 2
 }
@@ -482,7 +556,12 @@ pub fn (mut c SpoolCursor) next(ctx &bctx.Context, mut sp TelemetrySpool) !(Spoo
 	}
 	sp.check_ready()!
 	if c.open_instance_id != sp.open_instance_id {
-		return errors.new_literal(err_cursor_invalidated, .conflict, 'spool cursor invalidated by close or reopen')
+		return errors.new_literal(err_cursor_invalidated, .conflict, 'spool cursor does not belong to this spool instance')
+	}
+	if c.compaction_gen != sp.compaction_gen {
+		c.pending_block.destroy()
+		c.pending_idx = 0
+		return errors.new_literal(err_cursor_invalidated, .conflict, 'spool cursor invalidated by compaction')
 	}
 	check_ctx_ready(ctx)!
 	mut out := SpooledSample{}
@@ -504,32 +583,40 @@ pub fn (mut c SpoolCursor) destroy() {
 		return
 	}
 	c.initialized = false
+	c.pending_block.destroy()
+	c.pending_idx = 0
 	c.inner.destroy()
 }
 
 // TelemetrySpool persists unit-normalized Samples in a bounded storage.journal
 // with explicit LossPolicy, ack_up_to + compact_acked, and crash-safe .drop_oldest.
+// Supports both legacy v1 TSMP single-sample records and v2 TSMB Gorilla blocks.
 // Single owner; call close() / destroy() idempotently under -gc none.
 pub struct TelemetrySpool {
 	cfg SpoolConfig
 mut:
-	j                journal.Journal
-	open_instance_id u64
-	retained_seqs    []u64
-	retained_head    int
-	retained_len     int
-	offered          u64
-	appended         u64
-	filtered_qual    u64
-	dropped_newest   u64
-	dropped_oldest   u64
-	rejected_full    u64
-	floor_seq        u64
-	acked_seq        u64
-	acked_compacted  u64
-	fenced           bool
-	closed           bool
-	initialized      bool
+	j                 journal.Journal
+	open_instance_id  u64
+	compaction_gen    u64
+	retained_seqs     []u64
+	retained_head     int
+	retained_len      int
+	offered           u64
+	appended          u64
+	filtered_qual     u64
+	dropped_newest    u64
+	dropped_oldest    u64
+	rejected_full     u64
+	floor_seq         u64
+	acked_seq         u64
+	acked_compacted   u64
+	block_enabled     bool
+	max_block_samples int
+	max_block_bytes   u64
+	gorilla_cfg       GorillaConfig
+	fenced            bool
+	closed            bool
+	initialized       bool
 }
 
 fn (mut sp TelemetrySpool) push_retained_seq(seq u64) {
@@ -561,6 +648,11 @@ fn next_init_record(mut cur journal.ReplayCursor, mut j journal.Journal) !(journ
 }
 
 fn init_spool_from_journal(mut j journal.Journal, cfg SpoolConfig) !TelemetrySpool {
+	return init_spool_from_journal_with_blocks(mut j, cfg, 0, u64(spool_sample_bytes),
+		GorillaConfig{})
+}
+
+fn init_spool_from_journal_with_blocks(mut j journal.Journal, cfg SpoolConfig, max_block_samples int, max_block_bytes u64, gorilla_cfg GorillaConfig) !TelemetrySpool {
 	_ = telemetry_flow_version()
 	instance_id := next_spool_instance_id()!
 	mut floor_seq := u64(1)
@@ -627,7 +719,8 @@ fn init_spool_from_journal(mut j journal.Journal, cfg SpoolConfig) !TelemetrySpo
 			continue
 		}
 		rseq := rec.seq()
-		_ = decode_tsmp(rec.payload_view(), cfg.canonical_unit, cfg.max_samples) or {
+		validate_spool_record_payload(rec.payload_view(), cfg.canonical_unit, cfg.max_samples,
+			max_block_samples) or {
 			rec.destroy()
 			cur.destroy()
 			return err
@@ -704,18 +797,22 @@ fn init_spool_from_journal(mut j journal.Journal, cfg SpoolConfig) !TelemetrySpo
 
 	ok = true
 	return TelemetrySpool{
-		cfg:              cfg
-		j:                j
-		open_instance_id: instance_id
-		retained_seqs:    seqs
-		retained_head:    0
-		retained_len:     count
-		dropped_newest:   dropped_newest
-		dropped_oldest:   dropped_oldest
-		floor_seq:        floor_seq
-		acked_seq:        acked_seq
-		acked_compacted:  acked_compacted
-		initialized:      true
+		cfg:               cfg
+		j:                 j
+		open_instance_id:  instance_id
+		retained_seqs:     seqs
+		retained_head:     0
+		retained_len:      count
+		dropped_newest:    dropped_newest
+		dropped_oldest:    dropped_oldest
+		floor_seq:         floor_seq
+		acked_seq:         acked_seq
+		acked_compacted:   acked_compacted
+		block_enabled:     max_block_samples > 0
+		max_block_samples: max_block_samples
+		max_block_bytes:   max_block_bytes
+		gorilla_cfg:       gorilla_cfg
+		initialized:       true
 	}
 }
 
@@ -839,6 +936,7 @@ pub fn (mut sp TelemetrySpool) append(s Sample) !SpoolMeta {
 					sp.fenced = true
 					return map_spool_journal_err(err)
 				}
+				sp.compaction_gen++
 				return SpoolMeta{
 					status:      .dropped_oldest
 					journal_seq: meta.seq
@@ -928,6 +1026,7 @@ pub fn (mut sp TelemetrySpool) compact_acked() !u64 {
 		sp.fenced = true
 		return map_spool_journal_err(err)
 	}
+	sp.compaction_gen++
 	new_size := sp.j.size_bytes()
 	return if old_size > new_size { old_size - new_size } else { u64(0) }
 }
@@ -946,6 +1045,7 @@ pub fn (mut sp TelemetrySpool) replay_unacked() !SpoolCursor {
 	return SpoolCursor{
 		inner:            cur
 		open_instance_id: sp.open_instance_id
+		compaction_gen:   sp.compaction_gen
 		initialized:      true
 	}
 }

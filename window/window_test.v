@@ -1680,3 +1680,406 @@ fn test_ac46_swag_narrow_scalars_isolated() {
 	assert swag_i32_pop_isolated(mut si32) == -10
 	assert swag_i32_query_isolated(&si32) == 4
 }
+
+fn daba_u8_query_isolated(d &DabaLite[u8]) u8 {
+	return d.query() or {
+		errors.destroy_error(err)
+		return 0
+	}
+}
+
+fn daba_u8_pop_isolated(mut d DabaLite[u8]) u8 {
+	return d.pop() or {
+		errors.destroy_error(err)
+		return 0
+	}
+}
+
+fn test_ac47_daba_lite_fail_closed_noncommutative_and_boundaries() {
+	// Invalid configs & nil combine
+	if mut d0 := new_daba_lite[i64](DabaLiteConfig{ capacity: 0 }, swag_min_i64) {
+		d0.destroy()
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	if mut dn := new_daba_lite[i64](DabaLiteConfig{ capacity: -5 }, swag_min_i64) {
+		dn.destroy()
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	nil_fn := CombineFn[i64](unsafe { nil })
+	if mut d_nil := new_daba_lite[i64](DabaLiteConfig{ capacity: 4 }, nil_fn) {
+		d_nil.destroy()
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+
+	// Uninitialized zero-value fails closed & destroys idempotently
+	mut z := DabaLite[i64]{}
+	assert !z.is_valid() && z.len() == 0 && z.cap() == 0 && z.is_empty() && !z.is_full()
+	z.clear()
+	z.destroy()
+	z.destroy()
+	if _ := z.push(1) {
+		assert false
+	} else {
+		assert_err_code(err, err_uninitialized)
+	}
+	if _ := z.pop() {
+		assert false
+	} else {
+		assert_err_code(err, err_uninitialized)
+	}
+	if _ := z.query() {
+		assert false
+	} else {
+		assert_err_code(err, err_uninitialized)
+	}
+
+	// Capacity=1 full/empty wraparound boundary
+	mut d1 := new_daba_lite[i64](DabaLiteConfig{ capacity: 1 }, swag_min_i64) or {
+		assert false
+		return
+	}
+	assert d1.is_valid() && d1.cap() == 1 && d1.is_empty() && !d1.is_full()
+	if _ := d1.query() {
+		d1.destroy()
+		assert false
+		return
+	} else {
+		assert_err_code(err, err_empty_window)
+	}
+	if _ := d1.pop() {
+		d1.destroy()
+		assert false
+		return
+	} else {
+		assert_err_code(err, err_empty_window)
+	}
+	d1.push(42) or {
+		d1.destroy()
+		assert false
+		return
+	}
+	assert d1.len() == 1 && d1.is_full()
+	if _ := d1.push(99) {
+		d1.destroy()
+		assert false
+		return
+	} else {
+		assert_err_code(err, err_limit_exceeded)
+	}
+	assert (d1.query() or { -1 }) == 42
+	assert (d1.pop() or { -1 }) == 42
+	assert d1.is_empty()
+	d1.push(77) or {
+		d1.destroy()
+		assert false
+		return
+	}
+	assert (d1.query() or { -1 }) == 77
+	d1.destroy()
+	d1.destroy()
+
+	// Non-commutative 2x2 matrix parity across partial-flip & full-flip transitions
+	m_a := SwagMat2{
+		a00: 1
+		a01: 2
+		a10: 0
+		a11: 1
+	}
+	m_b := SwagMat2{
+		a00: 1
+		a01: 0
+		a10: 3
+		a11: 1
+	}
+	m_c := SwagMat2{
+		a00: 2
+		a01: 1
+		a10: 1
+		a11: 3
+	}
+	m_d := SwagMat2{
+		a00: 4
+		a01: 5
+		a10: 2
+		a11: 1
+	}
+	mut dm := new_daba_lite[SwagMat2](DabaLiteConfig{ capacity: 4 }, swag_mat2_mul) or {
+		assert false
+		return
+	}
+	defer {
+		dm.destroy()
+	}
+	dm.push(m_a) or {
+		assert false
+		return
+	}
+	dm.push(m_b) or {
+		assert false
+		return
+	}
+	dm.push(m_c) or {
+		assert false
+		return
+	}
+	assert dm.is_valid()
+	assert (dm.query() or { SwagMat2{} }) == swag_mat2_mul(swag_mat2_mul(m_a, m_b), m_c)
+	assert (dm.pop() or { SwagMat2{} }) == m_a
+	dm.push(m_d) or {
+		assert false
+		return
+	}
+	exp_bcd := swag_mat2_mul(swag_mat2_mul(m_b, m_c), m_d)
+	assert (dm.query() or { SwagMat2{} }) == exp_bcd
+	assert dm.is_valid()
+	dm.clear()
+	assert dm.is_empty() && dm.cap() == 4
+	dm.push(m_d) or {
+		assert false
+		return
+	}
+	assert (dm.query() or { SwagMat2{} }) == m_d
+
+	// Narrow scalar u8 isolated Result unwraps under -gc none LSan
+	mut du8 := new_daba_lite[u8](DabaLiteConfig{ capacity: 4 }, swag_max_u8) or {
+		assert false
+		return
+	}
+	defer {
+		du8.destroy()
+	}
+	du8.push(5) or {
+		assert false
+		return
+	}
+	du8.push(200) or {
+		assert false
+		return
+	}
+	du8.push(17) or {
+		assert false
+		return
+	}
+	assert daba_u8_query_isolated(&du8) == 200
+	assert daba_u8_pop_isolated(mut du8) == 5
+	assert daba_u8_pop_isolated(mut du8) == 200
+	assert daba_u8_query_isolated(&du8) == 17
+}
+
+fn fiba_u8_query_isolated(f &Fiba[u8]) u8 {
+	return f.query() or {
+		errors.destroy_error(err)
+		return 0
+	}
+}
+
+fn test_ac48_fiba_fail_closed_duplicates_eviction_and_range() {
+	// Invalid configs & nil combine
+	if mut f0 := new_fiba[i64](FibaConfig{ capacity: 0 }, swag_min_i64) {
+		f0.destroy()
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	if mut fb_ov := new_fiba[i64](FibaConfig{ capacity: max_int }, swag_min_i64) {
+		fb_ov.destroy()
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	nil_fn := CombineFn[i64](unsafe { nil })
+	if mut f_nil := new_fiba[i64](FibaConfig{ capacity: 4 }, nil_fn) {
+		f_nil.destroy()
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+
+	// Uninitialized zero-value fails closed & destroys idempotently
+	mut z := Fiba[i64]{}
+	assert !z.is_valid() && z.len() == 0 && z.cap() == 0 && z.is_empty() && !z.is_full()
+	z.clear()
+	z.destroy()
+	z.destroy()
+	if _ := z.insert(10, 1) {
+		assert false
+	} else {
+		assert_err_code(err, err_uninitialized)
+	}
+	if _ := z.pop_oldest() {
+		assert false
+	} else {
+		assert_err_code(err, err_uninitialized)
+	}
+	if _ := z.evict_before(10) {
+		assert false
+	} else {
+		assert_err_code(err, err_uninitialized)
+	}
+	if _ := z.evict_timestamp(10) {
+		assert false
+	} else {
+		assert_err_code(err, err_uninitialized)
+	}
+	if _ := z.query() {
+		assert false
+	} else {
+		assert_err_code(err, err_uninitialized)
+	}
+	if _ := z.query_range(0, 10) {
+		assert false
+	} else {
+		assert_err_code(err, err_uninitialized)
+	}
+
+	// Non-commutative duplicate timestamps + out-of-order + evict_before + evict_timestamp + query_range
+	m_a := SwagMat2{
+		a00: 1
+		a01: 2
+		a10: 0
+		a11: 1
+	}
+	m_b := SwagMat2{
+		a00: 1
+		a01: 0
+		a10: 3
+		a11: 1
+	}
+	m_c := SwagMat2{
+		a00: 2
+		a01: 1
+		a10: 1
+		a11: 3
+	}
+	m_d := SwagMat2{
+		a00: 4
+		a01: 5
+		a10: 2
+		a11: 1
+	}
+	mut fb := new_fiba[SwagMat2](FibaConfig{ capacity: 4 }, swag_mat2_mul) or {
+		assert false
+		return
+	}
+	defer {
+		fb.destroy()
+	}
+	if _ := fb.query() {
+		assert false
+	} else {
+		assert_err_code(err, err_empty_window)
+	}
+	if _ := fb.pop_oldest() {
+		assert false
+	} else {
+		assert_err_code(err, err_empty_window)
+	}
+	if _ := fb.evict_timestamp(100) {
+		assert false
+	} else {
+		assert_err_code(err, err_empty_window)
+	}
+
+	// Insert out of order with duplicate ts=200: (300, C), (100, A), (200, B), (200, D)
+	// Sorted order MUST be: (100, A), (200, B), (200, D), (300, C)
+	fb.insert(300, m_c) or {
+		assert false
+		return
+	}
+	fb.insert(100, m_a) or {
+		assert false
+		return
+	}
+	fb.insert(200, m_b) or {
+		assert false
+		return
+	}
+	fb.insert(200, m_d) or {
+		assert false
+		return
+	}
+	assert fb.len() == 4 && fb.is_full()
+	// Full capacity rejects atomically
+	if _ := fb.insert(400, m_a) {
+		assert false
+	} else {
+		assert_err_code(err, err_limit_exceeded)
+	}
+	exp_all := swag_mat2_mul(swag_mat2_mul(swag_mat2_mul(m_a, m_b), m_d), m_c)
+	assert (fb.query() or { SwagMat2{} }) == exp_all
+	assert (fb.peek_oldest() or { FibaEntry[SwagMat2]{} }).ts_ns == 100
+	assert (fb.peek_newest() or { FibaEntry[SwagMat2]{} }).ts_ns == 300
+
+	// Half-open query_range [200, 300) includes BOTH ts=200 entries (B*D) and excludes 300
+	assert (fb.query_range(200, 300) or { SwagMat2{} }) == swag_mat2_mul(m_b, m_d)
+	// Invalid range start >= end -> 50108; empty range -> 50111
+	if _ := fb.query_range(200, 200) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_input)
+	}
+	if _ := fb.query_range(201, 300) {
+		assert false
+	} else {
+		assert_err_code(err, err_empty_window)
+	}
+
+	// evict_timestamp(200) removes earliest duplicate (m_b), leaving (100, A), (200, D), (300, C)
+	ev_b := fb.evict_timestamp(200) or {
+		assert false
+		return
+	}
+	assert ev_b.ts_ns == 200 && ev_b.value == m_b
+	assert (fb.query() or { SwagMat2{} }) == swag_mat2_mul(swag_mat2_mul(m_a, m_d), m_c)
+
+	// Missing timestamp -> 50108 leaving state untouched
+	if _ := fb.evict_timestamp(999) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_input)
+	}
+	assert fb.len() == 3
+
+	// evict_before(200) evicts strictly < 200 (only 100, NOT 200!)
+	n_ev := fb.evict_before(200) or {
+		assert false
+		return
+	}
+	assert n_ev == 1 && fb.len() == 2
+	assert (fb.query() or { SwagMat2{} }) == swag_mat2_mul(m_d, m_c)
+
+	// clear() + reuse
+	fb.clear()
+	assert fb.is_empty() && fb.cap() == 4
+	fb.insert(min_i64, m_a) or {
+		assert false
+		return
+	}
+	fb.insert(max_i64, m_b) or {
+		assert false
+		return
+	}
+	assert (fb.query() or { SwagMat2{} }) == swag_mat2_mul(m_a, m_b)
+
+	// Narrow scalar u8 isolated unwrap
+	mut fu8 := new_fiba[u8](FibaConfig{ capacity: 16 }, swag_max_u8) or {
+		assert false
+		return
+	}
+	defer {
+		fu8.destroy()
+	}
+	for i := 0; i < 12; i++ {
+		fu8.insert(i64(100 - i * 3), u8(i * 10 + 1)) or {
+			assert false
+			return
+		}
+	}
+	assert fiba_u8_query_isolated(&fu8) == 111
+}

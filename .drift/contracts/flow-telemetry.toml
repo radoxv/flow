@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "flow-telemetry"
-intent = "Verify dimensional Sample validation and unit conversion, columnar SampleBatch normalization and QualityPolicy filtering, zero-boxing SensorRef reads with context cancellation, storage.journal-backed TelemetrySpool LossPolicy modes, acked compaction, and corruption fail-closed recovery, and unit-normalized TelemetryWindow aggregation in flow.telemetry."
+intent = "Verify dimensional Sample validation and unit conversion, columnar SampleBatch normalization and QualityPolicy filtering, zero-boxing SensorRef reads with context cancellation, storage.journal-backed TelemetrySpool LossPolicy modes, acked compaction, and corruption fail-closed recovery, Gorilla v2 time-series block compression with restart seek, raw fallback, bit-exact IEEE-754 codec parity, backward-compatible v1 TSMP + v2 TSMB spool decoding and finite-value enforcement, and unit-normalized TelemetryWindow aggregation in flow.telemetry."
 
 [use]
 profile = "flow-api@1"
@@ -128,6 +128,48 @@ then.ok = false
 then.error_code = "50201"
 then.category = "invalid_input"
 then.int_output = 50202
+
+[cases.gorilla-v2-bit-exact-compression-fallback-and-seek]
+at = ["unit"]
+writes = []
+when.operation = "gorilla_v2_roundtrip_seek"
+when.int_input = 128
+when.int_arg = 16
+then.ok = true
+then.error_code = ""
+then.int_output = 32
+then.int_secondary = 128
+then.int_tertiary = 2
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.gorilla-v2-corrupt-and-unset-policy-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "gorilla_v2_corrupt_unset"
+when.int_arg = 44
+then.ok = false
+then.error_code = "50211"
+then.category = "corrupt"
+then.int_output = 50201
+then.int_secondary = 50211
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.spool-v2-tsmb-backward-compat-v1-and-finite-reject]
+at = ["unit"]
+writes = []
+when.operation = "spool_v2_v1_compat_finite"
+when.int_limit = 4
+when.samples = [1, 2, 10, 11, 12]
+then.ok = false
+then.error_code = "50211"
+then.category = "corrupt"
+then.int_output = 5
+then.int_secondary = 3
+then.bool_output = true
+then.bool_secondary = true
+then.items = [1, 2, 10, 11, 12]
 
 [approval]
 behavior_ref = "dr2b:2400122bf76f"

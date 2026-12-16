@@ -1478,3 +1478,540 @@ fn test_sensor_ref_read_into_batch_limits() {
 	assert r2.read_count == 1 && r2.accepted_count == 1 && !r2.reached_eof
 	assert b.len() == 1
 }
+
+fn test_ac49_gorilla_v2_codec_bit_exact_fallback_seek_and_corruption() {
+	// 1. Config & input validation fail closed
+	one_ts := [i64(1)]
+	one_val := [1.0]
+	defer {
+		unsafe {
+			one_ts.free()
+			one_val.free()
+		}
+	}
+	if mut b0 := encode_gorilla_block(one_ts, one_val, GorillaConfig{
+		restart_interval: 0
+		fallback_policy:  .auto_raw
+	})
+	{
+		b0.destroy()
+		assert false
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_invalid_config
+	}
+	if mut b1 := encode_gorilla_block(one_ts, one_val, GorillaConfig{
+		restart_interval: 64
+		fallback_policy:  .unset
+	})
+	{
+		b1.destroy()
+		assert false
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_invalid_config
+	}
+	empty_ts := []i64{}
+	empty_vals := []f64{}
+	cfg := GorillaConfig{
+		restart_interval: 16
+		fallback_policy:  .auto_raw
+	}
+	if mut be := encode_gorilla_block(empty_ts, empty_vals, cfg) {
+		be.destroy()
+		assert false
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_invalid_input
+	}
+
+	// 2. Bit-exact IEEE-754 u64 roundtrip: +0.0, -0.0, +Inf, -Inf, subnormals, custom NaN payloads,
+	//    and extreme alternating min_i64 / max_i64 timestamps under BOTH .force_gorilla and .auto_raw!
+	special_ts := [min_i64, max_i64, min_i64, i64(-1), i64(0), i64(1), max_i64 - 1, max_i64]
+	special_bits := [
+		u64(0x0000_0000_0000_0000), // +0.0
+		u64(0x8000_0000_0000_0000), // -0.0
+		u64(0x7ff0_0000_0000_0000), // +Inf
+		u64(0xfff0_0000_0000_0000), // -Inf
+		u64(0x7ff8_0000_1234_5678), // quiet NaN with payload
+		u64(0xfff8_abcd_0000_0001), // negative quiet NaN with payload
+		u64(0x7ff0_0000_0000_0001), // signaling NaN pattern
+		u64(0x0000_0000_0000_0001), // smallest positive subnormal
+	]
+	mut special_vals := []f64{len: special_bits.len, cap: special_bits.len}
+	for i := 0; i < special_bits.len; i++ {
+		special_vals[i] = math.f64_from_bits(special_bits[i])
+	}
+	defer {
+		unsafe {
+			special_ts.free()
+			special_bits.free()
+			special_vals.free()
+		}
+	}
+
+	pols := [GorillaFallbackPolicy.force_gorilla, .auto_raw, .force_raw]
+	defer {
+		unsafe { pols.free() }
+	}
+	for pol in pols {
+		c := GorillaConfig{
+			restart_interval: 4
+			fallback_policy:  pol
+		}
+		mut blk := encode_gorilla_block(special_ts, special_vals, c)!
+		mut raw := []u8{len: blk.len(), cap: blk.len()}
+		_ = blk.copy_into(mut raw)!
+		mut dec := decode_gorilla_block(raw)!
+		assert dec.len() == special_ts.len
+		tv := dec.timestamps_ns_view()!
+		vv := dec.values_view()!
+		for i := 0; i < special_ts.len; i++ {
+			assert tv.at(i)! == special_ts[i]
+			assert math.f64_bits(vv.at(i)!) == special_bits[i]
+		}
+		dec.destroy()
+		blk.destroy()
+		unsafe { raw.free() }
+	}
+
+	// 3. Regular telemetry compresses strongly under .gorilla and seeks cleanly via restart directory
+	n := 256
+	mut reg_ts := []i64{len: n, cap: n}
+	mut reg_vals := []f64{len: n, cap: n}
+	for i := 0; i < n; i++ {
+		reg_ts[i] = i64(1_700_000_000 + i) * i64(time.second)
+		reg_vals[i] = 20.0 + f64(i / 8) * 0.25
+	}
+	defer {
+		unsafe {
+			reg_ts.free()
+			reg_vals.free()
+		}
+	}
+	mut reg_blk := encode_gorilla_block(reg_ts, reg_vals, cfg)!
+	defer {
+		reg_blk.destroy()
+	}
+	assert reg_blk.header().encoding == .gorilla
+	assert reg_blk.header().monotonic_ts
+	assert reg_blk.header().restart_count == n / 16
+	assert reg_blk.len() < (n * 16) / 5 // >5x compression on regular series
+	mut reg_raw := []u8{len: reg_blk.len(), cap: reg_blk.len()}
+	defer {
+		unsafe { reg_raw.free() }
+	}
+	_ = reg_blk.copy_into(mut reg_raw)!
+
+	mut s_ts := []i64{len: n, cap: n}
+	mut s_vals := []f64{len: n, cap: n}
+	defer {
+		unsafe {
+			s_ts.free()
+			s_vals.free()
+		}
+	}
+	got_idx := seek_gorilla_index_into(reg_raw, 195, mut s_ts, mut s_vals)!
+	assert got_idx == n - 195
+	for i := 0; i < got_idx; i++ {
+		assert s_ts[i] == reg_ts[195 + i]
+		assert math.f64_bits(s_vals[i]) == math.f64_bits(reg_vals[195 + i])
+	}
+	got_ts := seek_gorilla_timestamp_into(reg_raw, reg_ts[195], mut s_ts, mut s_vals)!
+	assert got_ts == n - 195
+	assert s_ts[0] == reg_ts[195]
+	// Timestamp beyond last_ts_ns returns 0
+	assert seek_gorilla_timestamp_into(reg_raw, reg_ts[n - 1] + 1, mut s_ts, mut s_vals)! == 0
+
+	// 3b. Duplicate timestamps straddling multiple restart boundaries (H1 regression!)
+	dup_ts := [i64(1), 2, 5, 5, 5, 5, 5, 5, 6, 7]
+	dup_vals := [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+	defer {
+		unsafe {
+			dup_ts.free()
+			dup_vals.free()
+		}
+	}
+	dup_pols := [GorillaFallbackPolicy.force_gorilla, .force_raw]
+	defer {
+		unsafe { dup_pols.free() }
+	}
+	for dp in dup_pols {
+		mut dblk := encode_gorilla_block(dup_ts, dup_vals, GorillaConfig{
+			restart_interval: 4
+			fallback_policy:  dp
+		})!
+		mut draw := []u8{len: dblk.len(), cap: dblk.len()}
+		_ = dblk.copy_into(mut draw)!
+		mut dt_out := []i64{len: dup_ts.len, cap: dup_ts.len}
+		mut dv_out := []f64{len: dup_ts.len, cap: dup_ts.len}
+		got_dup := seek_gorilla_timestamp_into(draw, 5, mut dt_out, mut dv_out)!
+		assert got_dup == 8
+		for i := 0; i < got_dup; i++ {
+			assert dt_out[i] == dup_ts[2 + i]
+			assert math.f64_bits(dv_out[i]) == math.f64_bits(dup_vals[2 + i])
+		}
+		unsafe {
+			dt_out.free()
+			dv_out.free()
+			draw.free()
+		}
+		dblk.destroy()
+	}
+
+	// 4. Random incompressible block automatically falls back to .raw under .auto_raw
+	mut inc_ts := []i64{len: 128, cap: 128}
+	mut inc_vals := []f64{len: 128, cap: 128}
+	mut s_rng := u64(0x9e3779b97f4a7c15)
+	for i := 0; i < 128; i++ {
+		s_rng = s_rng * u64(6364136223846793005) + u64(1442695040888963407)
+		inc_ts[i] = i64(s_rng)
+		s_rng = s_rng * u64(6364136223846793005) + u64(1442695040888963407)
+		inc_vals[i] = math.f64_from_bits(s_rng)
+	}
+	defer {
+		unsafe {
+			inc_ts.free()
+			inc_vals.free()
+		}
+	}
+	mut inc_blk := encode_gorilla_block(inc_ts, inc_vals, cfg)!
+	defer {
+		inc_blk.destroy()
+	}
+	assert inc_blk.header().encoding == .raw
+	assert inc_blk.len() == gorilla_raw_block_bytes(128)!
+
+	// 5. Corruption fail-closed (50211): bit flips, truncation, bad magic
+	flip_offsets := [0, 4, 6, 7, 12, 20, gorilla_header_bytes, reg_raw.len - 1]
+	defer {
+		unsafe { flip_offsets.free() }
+	}
+	for off in flip_offsets {
+		reg_raw[off] ^= 0xff
+		if mut zd := decode_gorilla_block(reg_raw) {
+			zd.destroy()
+			reg_raw[off] ^= 0xff
+			assert false
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			reg_raw[off] ^= 0xff
+			assert code == err_corrupt_spool
+		}
+	}
+	trunc := unsafe { reg_raw[0..reg_raw.len - 1] }
+	if mut zd := decode_gorilla_block(trunc) {
+		zd.destroy()
+		assert false
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_corrupt_spool
+	}
+}
+
+fn test_ac49_tsmb_v2_and_spool_v1_backward_compat_and_finite_contract() {
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	gcfg := GorillaConfig{
+		restart_interval: 16
+		fallback_policy:  .auto_raw
+	}
+
+	// 1. Standalone v1 TSMP backward-compatible decode + v2 TSMB heterogeneous civil metadata roundtrip
+	s_v1 := make_sample(7, 2, 10, 500, 23.5, units.unit_celsius(), .good)
+	raw_v1 := encode_tsmp(s_v1, 4)
+	defer {
+		unsafe { raw_v1.free() }
+	}
+	mut dec_v1 := decode_sample_block(raw_v1, units.unit_celsius())!
+	defer {
+		dec_v1.destroy()
+	}
+	assert dec_v1.len() == 1
+	got_v1 := dec_v1.at(0)!
+	assert got_v1.sensor_id == 7 && got_v1.channel_id == 2 && got_v1.seq == 10
+	assert math.f64_bits(got_v1.quantity.value()) == math.f64_bits(23.5)
+
+	// Heterogeneous civil metadata + mixed Kelvin/Celsius units -> normalized to Celsius
+	ts_a := clock.new_timestamp(1_700_000_000, 123_456_789, 120, .fixed_offset, 9, .system_utc)!
+	ts_b := clock.new_timestamp(1_700_000_010, 987_654_321, -300, .fixed_offset, 6, .manual)!
+	het := [
+		new_sample(11, 1, 100, ts_a, units.new_quantity(20.0, units.unit_celsius())!, .good)!,
+		new_sample(12, 3, 250, ts_b, units.new_quantity(303.15, units.unit_kelvin())!, .uncertain)!,
+	]
+	defer {
+		unsafe { het.free() }
+	}
+	mut blk_het := encode_sample_block_v2(het, units.unit_celsius(), gcfg)!
+	defer {
+		blk_het.destroy()
+	}
+	assert blk_het.sample_count() == 2
+	assert blk_het.gorilla_header().count == 2
+	assert blk_het.gorilla_header().monotonic_ts
+	mut blk_raw_enc := encode_sample_block_v2(het, units.unit_celsius(), GorillaConfig{
+		restart_interval: 16
+		fallback_policy:  .force_raw
+	})!
+	assert blk_raw_enc.gorilla_header().encoding == .raw
+	blk_raw_enc.destroy()
+	mut raw_het := []u8{len: blk_het.len(), cap: blk_het.len()}
+	defer {
+		unsafe { raw_het.free() }
+	}
+	_ = blk_het.copy_into(mut raw_het)!
+	mut dec_het := decode_sample_block(raw_het, units.unit_celsius())!
+	defer {
+		dec_het.destroy()
+	}
+	assert dec_het.len() == 2
+	h0 := dec_het.at(0)!
+	h1 := dec_het.at(1)!
+	assert h0.sensor_id == 11 && h0.channel_id == 1 && h0.seq == 100
+	assert h0.ts.offset_minutes() == 120 && h0.ts.source() == .system_utc && h0.ts.frac_digits() == 9
+	assert h1.sensor_id == 12 && h1.channel_id == 3 && h1.seq == 250 && h1.quality == .uncertain
+	assert h1.ts.offset_minutes() == -300 && h1.ts.source() == .manual && h1.ts.frac_digits() == 6
+	assert math.abs(h1.quantity.value() - 30.0) < 1e-9
+
+	// 2. Finite-value contract separation: crafted TSMB carrying a valid TSGB block with NaN MUST fail 50211!
+	nan_ts := [i64(1_000_000_000)]
+	nan_vals := [math.f64_from_bits(u64(0x7ff8_0000_1234_5678))]
+	defer {
+		unsafe {
+			nan_ts.free()
+			nan_vals.free()
+		}
+	}
+	mut nan_tsgb := encode_gorilla_block(nan_ts, nan_vals, GorillaConfig{
+		restart_interval: 16
+		fallback_policy:  .force_raw
+	})!
+	defer {
+		nan_tsgb.destroy()
+	}
+	mut nan_graw := []u8{len: nan_tsgb.len(), cap: nan_tsgb.len()}
+	defer {
+		unsafe { nan_graw.free() }
+	}
+	_ = nan_tsgb.copy_into(mut nan_graw)!
+	// Craft valid TSMB header + uniform meta + seq + qual + nan_tsgb + valid CRC32C
+	t_len := spool_block_header_bytes + tsmb_meta_entry_bytes + 8 + 1 + nan_graw.len
+	mut crafted := []u8{len: t_len, cap: t_len}
+	defer {
+		unsafe { crafted.free() }
+	}
+	crafted[0] = spool_block_magic[0]
+	crafted[1] = spool_block_magic[1]
+	crafted[2] = spool_block_magic[2]
+	crafted[3] = spool_block_magic[3]
+	write_u16_le(mut crafted, 4, spool_block_format_version)
+	crafted[6] = tsmb_flag_uniform_meta | tsmb_flag_unit_stride_seq
+	write_u32_le(mut crafted, 8, 1)
+	write_u32_le(mut crafted, 12, 0)
+	write_unit_fields(mut crafted, 16, units.unit_celsius())
+	write_u32_le(mut crafted, 40, u32(nan_graw.len))
+	write_sample_meta(mut crafted, spool_block_header_bytes, s_v1)
+	write_u64_le(mut crafted, spool_block_header_bytes + tsmb_meta_entry_bytes, 1)
+	crafted[spool_block_header_bytes + tsmb_meta_entry_bytes + 8] = u8(1)
+	g_dst_off := spool_block_header_bytes + tsmb_meta_entry_bytes + 9
+	for i := 0; i < nan_graw.len; i++ {
+		crafted[g_dst_off + i] = nan_graw[i]
+	}
+	write_u32_le(mut crafted, 44, tsmb_compute_crc32c(crafted))
+	if mut z_nan := decode_sample_block(crafted, units.unit_celsius()) {
+		z_nan.destroy()
+		assert false
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_corrupt_spool
+	}
+
+	// 3. Mixed v1 TSMP + v2 TSMB TelemetrySpool reopen, unified replay, ack/compact, and cursor invalidation
+	cfg_v1 := SpoolConfig{
+		max_samples:     4
+		max_total_bytes: min_spool_bytes(4)!
+		canonical_unit:  units.unit_celsius()
+		quality_policy:  .good_only
+		loss_policy:     .drop_oldest
+		durability:      .memory_only
+		recovery:        .strict_fail
+	}
+	mut sp1 := open_spool_memory(cfg_v1)!
+	_ = sp1.append(make_sample(1, 0, 1, 10, 20.0, units.unit_celsius(), .good))!
+	_ = sp1.append(make_sample(1, 0, 2, 11, 21.0, units.unit_celsius(), .good))!
+	mut v1_bytes := []u8{len: int(sp1.size_bytes()), cap: int(sp1.size_bytes())}
+	defer {
+		unsafe { v1_bytes.free() }
+	}
+	_ = sp1.copy_raw_bytes_into(mut v1_bytes)!
+	sp1.destroy()
+
+	bcfg := SpoolBlockConfig{
+		max_records:       4
+		max_block_samples: 64
+		max_block_bytes:   2048
+		max_total_bytes:   min_block_spool_bytes(4, 2048)!
+		canonical_unit:    units.unit_celsius()
+		quality_policy:    .good_only
+		loss_policy:       .drop_oldest
+		durability:        .memory_only
+		recovery:          .strict_fail
+		gorilla:           gcfg
+	}
+	// Reopen legacy v1 journal under v2 block-enabled spool
+	mut sp2 := open_block_spool_memory_from_bytes(v1_bytes, bcfg)!
+	defer {
+		sp2.destroy()
+	}
+	assert sp2.stats().retained == 2
+	// Append a v2 Gorilla block of 8 samples (with 1 bad filtered out -> 7 stored)
+	mut batch_v2 := []Sample{cap: 8}
+	defer {
+		unsafe { batch_v2.free() }
+	}
+	for i := 0; i < 7; i++ {
+		batch_v2 << make_sample(1, 0, u64(10 + i), i64(20 + i), 25.0 + f64(i) * 0.5,
+			units.unit_celsius(), .good)
+	}
+	batch_v2 << make_sample(1, 0, 99, 28, 99.0, units.unit_celsius(), .bad)
+	m_blk := sp2.append_block(batch_v2)!
+	assert m_blk.status == .appended && m_blk.journal_seq == 3
+	st_blk := sp2.stats()
+	assert st_blk.retained == 3 && st_blk.offered == 1 && st_blk.appended == 1
+		&& st_blk.filtered_quality == 0
+
+	// All-filtered block increments offered & filtered_quality by 1 (record-consistent conservation)
+	only_bad := [make_sample(1, 0, 199, 29, 99.0, units.unit_celsius(), .bad)]
+	defer {
+		unsafe { only_bad.free() }
+	}
+	m_bad := sp2.append_block(only_bad)!
+	assert m_bad.status == .filtered_quality
+	st_after_bad := sp2.stats()
+	assert st_after_bad.offered == st_after_bad.appended + st_after_bad.filtered_quality +
+		st_after_bad.dropped_newest + st_after_bad.rejected_full
+
+	// Unified SpoolCursor replays 2 v1 TSMP samples + 7 v2 TSMB samples = 9 total,
+	// with exact record_complete boundaries (true on v1, false on non-final v2, true on final v2)!
+	mut cur := sp2.replay_unacked()!
+	defer {
+		cur.destroy()
+	}
+	mut got_seqs := []u64{cap: 10}
+	defer {
+		unsafe { got_seqs.free() }
+	}
+	for {
+		item, has := cur.next(&bg, mut sp2)!
+		if !has {
+			break
+		}
+		got_seqs << item.sample.seq
+		if item.journal_seq <= 2 {
+			assert item.record_complete
+		} else if item.sample.seq < 16 {
+			assert !item.record_complete
+		} else {
+			assert item.record_complete
+		}
+	}
+	assert got_seqs.len == 9
+	assert got_seqs[0] == 1 && got_seqs[1] == 2 && got_seqs[2] == 10 && got_seqs[8] == 16
+
+	// H2 + M1 regressions: wrong-spool next() preserves pending block; ack_up_to discards pending block!
+	sp2.ack_up_to(2)!
+	_ = sp2.compact_acked()!
+	mut other_sp := open_block_spool_memory(bcfg)!
+	defer {
+		other_sp.destroy()
+	}
+	mut mid_cur := sp2.replay_unacked()!
+	defer {
+		mid_cur.destroy()
+	}
+	first_blk_item, has_first := mid_cur.next(&bg, mut sp2)!
+	assert has_first && first_blk_item.sample.seq == 10 && !first_blk_item.record_complete
+	// Wrong spool fails 50216 WITHOUT destroying mid_cur's pending block
+	if _, _ := mid_cur.next(&bg, mut other_sp) {
+		assert false
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_cursor_invalidated
+	}
+	// Retrying on the owning spool yields the next sample (seq 11) intact!
+	second_blk_item, has_second := mid_cur.next(&bg, mut sp2)!
+	assert has_second && second_blk_item.sample.seq == 11 && !second_blk_item.record_complete
+	// Calling ack_up_to(3) without compacting immediately suppresses remaining samples in block 3!
+	sp2.ack_up_to(3)!
+	_, has_after_ack := mid_cur.next(&bg, mut sp2)!
+	assert !has_after_ack
+
+	// Compaction still invalidates open cursors with 50216
+	_ = sp2.compact_acked()!
+	if _, _ := mid_cur.next(&bg, mut sp2) {
+		assert false
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_cursor_invalidated
+	}
+
+	// M2 & M3 config/reopen guards: unusable max_block_bytes (<134 raw / <142 gorilla) & shrunk max_block_samples
+	if mut z_small := open_block_spool_memory(SpoolBlockConfig{
+		max_records:       2
+		max_block_samples: 4
+		max_block_bytes:   80
+		max_total_bytes:   4096
+		canonical_unit:    units.unit_celsius()
+		quality_policy:    .good_only
+		loss_policy:       .fail_fast
+		durability:        .memory_only
+		recovery:          .strict_fail
+		gorilla:           gcfg
+	})
+	{
+		z_small.destroy()
+		assert false
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_invalid_config
+	}
+	mut sp_m2 := open_block_spool_memory(bcfg)!
+	_ = sp_m2.append_block(batch_v2)!
+	mut raw_m2 := []u8{len: int(sp_m2.size_bytes()), cap: int(sp_m2.size_bytes())}
+	defer {
+		unsafe { raw_m2.free() }
+	}
+	_ = sp_m2.copy_raw_bytes_into(mut raw_m2)!
+	sp_m2.destroy()
+	if mut z_m2 := open_block_spool_memory_from_bytes(raw_m2, SpoolBlockConfig{
+		max_records:       4
+		max_block_samples: 2
+		max_block_bytes:   2048
+		max_total_bytes:   min_block_spool_bytes(4, 2048)!
+		canonical_unit:    units.unit_celsius()
+		quality_policy:    .good_only
+		loss_policy:       .drop_oldest
+		durability:        .memory_only
+		recovery:          .strict_fail
+		gorilla:           gcfg
+	})
+	{
+		z_m2.destroy()
+		assert false
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_invalid_config
+	}
+}
