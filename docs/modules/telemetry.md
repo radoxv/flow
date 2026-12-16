@@ -45,10 +45,12 @@
      checked overflow escapes (supporting full `min_i64..max_i64`), XOR
      leading/trailing-zero `u64` IEEE-754 float compression (strictly preserving
      bit-for-bit `math.f64_bits` across `-0.0`, `+0.0`, subnormals, `+/-Inf`,
-     and arbitrary NaN payloads), periodic byte-aligned restart points for
-     `O(1)` index seek and `O(log R)` monotonic timestamp seek, Castagnoli
-     CRC32C verification via `storage.pages`, and automatic `.raw` fallback on
-     incompressible blocks under `GorillaFallbackPolicy.auto_raw`.
+     and arbitrary NaN payloads), periodic byte-aligned restart points to locate
+     starting segments (`O(1)` index lookup / `O(log R)` monotonic timestamp
+     binary search, with `O(N)` full-block CRC32C and segment verification before
+     mutating caller destinations), Castagnoli CRC32C verification via
+     `storage.pages`, and automatic `.raw` fallback on incompressible blocks
+     under `GorillaFallbackPolicy.auto_raw`.
    - `TSMB` v2 sample block encoding & `TelemetrySpool` v2 integration
      (`EncodedSampleBlock`, `encode_sample_block_v2`, `decode_sample_block`,
      `SpoolBlockConfig`, `min_block_spool_bytes`, `open_block_spool_*`,

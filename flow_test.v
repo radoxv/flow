@@ -1977,3 +1977,369 @@ fn test_batch_copy_try_push_and_slice_overflow() ! {
 	}
 	unsafe { arr5.free() }
 }
+
+struct HardeningProdArgs {
+mut:
+	ch         Channel[int]
+	ctx        bctx.Context
+	start_id   int
+	count      int
+	accepted   int
+	canceled   int
+	closed_cnt int
+	other_err  int
+	use_to     bool
+}
+
+fn hardening_prod_worker(mut a HardeningProdArgs) {
+	for i := 0; i < a.count; i++ {
+		if a.use_to {
+			mut tctx, mut tcancel := bctx.with_timeout(mut a.ctx, 2 * time.millisecond, bctx.ContextOptions{
+				max_callbacks: 4
+				max_children:  4
+			}) or {
+				errors.destroy_error(err)
+				a.other_err++
+				return
+			}
+			if _ := a.ch.send(mut tctx, a.start_id + i) {
+				a.accepted++
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				if code == err_canceled || code == err_deadline_exceeded {
+					a.canceled++
+				} else if code == err_closed {
+					a.closed_cnt++
+					tcancel.close()
+					tctx.destroy()
+					return
+				} else {
+					a.other_err++
+				}
+			}
+			tcancel.close()
+			tctx.destroy()
+		} else {
+			if _ := a.ch.send(mut a.ctx, a.start_id + i) {
+				a.accepted++
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				if code == err_canceled || code == err_deadline_exceeded {
+					a.canceled++
+				} else if code == err_closed {
+					a.closed_cnt++
+					return
+				} else {
+					a.other_err++
+				}
+			}
+		}
+	}
+}
+
+struct HardeningConsArgs {
+mut:
+	ch       Channel[int]
+	ctx      bctx.Context
+	received int
+	canceled int
+	eos      bool
+	other    int
+}
+
+fn hardening_cons_worker(mut a HardeningConsArgs) {
+	for {
+		if _, ok := a.ch.recv(mut a.ctx) {
+			if !ok {
+				a.eos = true
+				return
+			}
+			a.received++
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_canceled || code == err_deadline_exceeded {
+				a.canceled++
+				return
+			}
+			a.other++
+			return
+		}
+	}
+}
+
+fn hardening_try_send_isolated(mut ch Channel[int], v int) int {
+	ok := ch.try_send(v) or {
+		errors.destroy_error(err)
+		return 0
+	}
+	return if ok { 1 } else { 0 }
+}
+
+struct HeapDropConcurrentArgs {
+mut:
+	ch         Channel[HeapItem]
+	start_id   int
+	count      int
+	freed_here int
+	received   int
+}
+
+fn heap_drop_concurrent_producer(mut a HeapDropConcurrentArgs) {
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	for i := 0; i < a.count; i++ {
+		item := new_heap_item(a.start_id + i)
+		if res := a.ch.send(mut bg, item) {
+			if res.status == .dropped_oldest && res.has_evicted {
+				destroy_heap_item(res.evicted, voidptr(&a.freed_here))
+			}
+		} else {
+			errors.destroy_error(err)
+			destroy_heap_item(item, voidptr(&a.freed_here))
+			return
+		}
+	}
+}
+
+fn heap_drop_concurrent_consumer(mut a HeapDropConcurrentArgs) {
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	for {
+		item, ok := a.ch.recv(mut bg) or {
+			errors.destroy_error(err)
+			return
+		}
+		if !ok {
+			return
+		}
+		a.received++
+		destroy_heap_item(item, voidptr(&a.freed_here))
+	}
+}
+
+fn test_channel_concurrent_close_cancel_timeout_and_drop_oldest_tsan() ! {
+	// 1. Concurrent close + cancel + short timeout + try_send storm under TSan & LSan
+	for _ in 0 .. 4 {
+		mut bg := bctx.background()
+		mut cctx, mut cancel := bctx.with_cancel_bounded(mut bg, 16, 16)!
+		mut ch := new_channel[int](ChannelConfig{
+			capacity:     2
+			backpressure: .block
+		})!
+
+		mut p1 := &HardeningProdArgs{
+			ch:       ch.clone_handle()!
+			ctx:      cctx
+			start_id: 1
+			count:    150
+			use_to:   false
+		}
+		mut p2 := &HardeningProdArgs{
+			ch:       ch.clone_handle()!
+			ctx:      bg
+			start_id: 1001
+			count:    150
+			use_to:   true
+		}
+		mut p3 := &HardeningProdArgs{
+			ch:       ch.clone_handle()!
+			ctx:      bg
+			start_id: 2001
+			count:    150
+			use_to:   false
+		}
+		mut c1 := &HardeningConsArgs{
+			ch:  ch.clone_handle()!
+			ctx: cctx
+		}
+		mut c2 := &HardeningConsArgs{
+			ch:  ch.clone_handle()!
+			ctx: bg
+		}
+
+		tp1 := spawn hardening_prod_worker(mut p1)
+		tp2 := spawn hardening_prod_worker(mut p2)
+		tp3 := spawn hardening_prod_worker(mut p3)
+		tc1 := spawn hardening_cons_worker(mut c1)
+		tc2 := spawn hardening_cons_worker(mut c2)
+
+		mut main_try_sent := 0
+		for s := 0; s < 16; s++ {
+			_ = ch.stats()
+			main_try_sent += hardening_try_send_isolated(mut ch, 9000 + s)
+			if s == 6 {
+				cancel.cancel()
+			}
+			if s == 12 {
+				ch.close()
+			}
+			time.sleep(200 * time.microsecond)
+		}
+		ch.close()
+		tp1.wait()
+		tp2.wait()
+		tp3.wait()
+		tc1.wait()
+		tc2.wait()
+
+		assert p1.other_err == 0 && p2.other_err == 0 && p3.other_err == 0
+		assert c1.other == 0 && c2.other == 0
+		st := ch.stats()
+		assert u64(p1.accepted + p2.accepted + p3.accepted + main_try_sent) == st.enqueued
+		assert u64(c1.received + c2.received) == st.dequeued
+		assert st.offered == st.enqueued + st.dropped_newest + st.rejected_full +
+			st.canceled_sends + st.closed_sends
+		assert st.enqueued == st.dequeued + st.dropped_oldest + u64(st.current_len)
+		assert st.current_len == 0
+
+		p1.ch.destroy()
+		p2.ch.destroy()
+		p3.ch.destroy()
+		c1.ch.destroy()
+		c2.ch.destroy()
+		ch.destroy()
+		cancel.close()
+		cctx.destroy()
+		bg.destroy()
+		unsafe {
+			free(p1)
+			free(p2)
+			free(p3)
+			free(c1)
+			free(c2)
+		}
+	}
+
+	// 2. Concurrent .drop_oldest HeapItem ownership conservation (every item freed exactly once)
+	mut hch := new_channel[HeapItem](ChannelConfig{
+		capacity:     4
+		backpressure: .drop_oldest
+	})!
+	defer {
+		hch.destroy()
+	}
+	mut hp1 := &HeapDropConcurrentArgs{
+		ch:       hch.clone_handle()!
+		start_id: 1
+		count:    250
+	}
+	mut hp2 := &HeapDropConcurrentArgs{
+		ch:       hch.clone_handle()!
+		start_id: 1001
+		count:    250
+	}
+	mut hc1 := &HeapDropConcurrentArgs{
+		ch: hch.clone_handle()!
+	}
+	mut hc2 := &HeapDropConcurrentArgs{
+		ch: hch.clone_handle()!
+	}
+	htp1 := spawn heap_drop_concurrent_producer(mut hp1)
+	htp2 := spawn heap_drop_concurrent_producer(mut hp2)
+	htc1 := spawn heap_drop_concurrent_consumer(mut hc1)
+	htc2 := spawn heap_drop_concurrent_consumer(mut hc2)
+	htp1.wait()
+	htp2.wait()
+	hch.close()
+	htc1.wait()
+	htc2.wait()
+
+	assert hp1.freed_here + hp2.freed_here + hc1.freed_here + hc2.freed_here == 500
+	hst := hch.stats()
+	assert hst.offered == 500 && hst.enqueued == 500
+	assert hst.dequeued + hst.dropped_oldest == 500 && hst.current_len == 0
+
+	hp1.ch.destroy()
+	hp2.ch.destroy()
+	hc1.ch.destroy()
+	hc2.ch.destroy()
+	unsafe {
+		free(hp1)
+		free(hp2)
+		free(hc1)
+		free(hc2)
+	}
+}
+
+fn assert_zero_seq_snapshot_rejected(cfg CheckpointStoreConfig, payload []u8) ! {
+	mut st0 := open_checkpoint_store_memory(cfg)!
+	defer {
+		st0.destroy()
+	}
+	mut zsnap := st0.j.snapshot(payload)!
+	zsnap.destroy()
+	raw_len := int(st0.size_bytes())
+	mut raw := []u8{len: raw_len, cap: raw_len}
+	defer {
+		unsafe { raw.free() }
+	}
+	_ = st0.copy_raw_bytes_into(mut raw)!
+	if mut z_re := open_checkpoint_store_memory_from_bytes(raw, cfg) {
+		z_re.destroy()
+		assert false
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_corrupt_checkpoint
+	}
+}
+
+fn test_checkpoint_hardening_u32_framing_and_zero_seq_snapshot() ! {
+	// 1. Exact accept/reject boundary for u32 FCKP + 2x journal record framing limit (snapshot marker headroom)
+	max_ok_state := u64(max_u32) - u64(72) - u64(checkpoint_header_bytes + 1)
+	ok_min := min_checkpoint_store_bytes(1, max_ok_state)!
+	assert ok_min > max_ok_state
+	if _ := min_checkpoint_store_bytes(1, max_ok_state + 1) {
+		assert false
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_invalid_config
+	}
+	if mut bad_u32 := open_checkpoint_store_memory(CheckpointStoreConfig{
+		pipeline_id:     'p'
+		delivery:        .at_least_once
+		durability:      .memory_only
+		recovery:        .strict_fail
+		max_state_bytes: max_ok_state + 1
+		max_total_bytes: u64(max_u32) * 4
+	})
+	{
+		bad_u32.destroy()
+		assert false
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_invalid_config
+	}
+
+	// 2. Otherwise-empty journal containing a snapshot at seq == 0 MUST fail closed with err_corrupt_checkpoint
+	//    both for malformed payload [0] AND for a structurally valid FCKP payload (pinning snap_seq == 0 guard).
+	cfg := CheckpointStoreConfig{
+		pipeline_id:     'zsnap'
+		delivery:        .at_least_once
+		durability:      .memory_only
+		recovery:        .strict_fail
+		max_state_bytes: 32
+		max_total_bytes: 4096
+	}
+	bad_zero_payload := [u8(0)]
+	valid_fckp_state := [u8(7)]
+	valid_fckp_at_zero := encode_fckp('zsnap', .at_least_once, 1, 10, 0, false, valid_fckp_state)
+	defer {
+		unsafe {
+			bad_zero_payload.free()
+			valid_fckp_state.free()
+			valid_fckp_at_zero.free()
+		}
+	}
+	assert_zero_seq_snapshot_rejected(cfg, bad_zero_payload)!
+	assert_zero_seq_snapshot_rejected(cfg, valid_fckp_at_zero)!
+}

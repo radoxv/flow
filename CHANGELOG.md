@@ -4,6 +4,26 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+- `flow.telemetry`: harden `TSGB` v2 Gorilla inspection, segment decoding, and
+  index/timestamp seek against CRC-valid tampered headers, restart directories,
+  and skipped-segment inversions (validate header timestamp bounds, `.raw`
+  bounds and `monotonic_ts`, full `.gorilla` restart-directory contiguity and
+  `ts0` monotonicity, full-block zero-allocation segment pre-validation before
+  writing caller destinations for error-atomicity across `decode_gorilla_block_into`,
+  `seek_gorilla_index_into`, and `seek_gorilla_timestamp_into`, `u64`
+  segment/`TSMB` length arithmetic, `TSMB` embedded `TSGB` count mismatch
+  classification as `err_corrupt_spool` `50211`, and early
+  `gorilla_max_encoded_bytes` `err_limit_exceeded` rejection above the `u16`
+  restart limit under `.force_gorilla` — taking precedence before destination
+  size checks in `encode_gorilla_block_into`).
+- `flow`: enforce `u32` `FCKP`/journal record framing bounds in
+  `min_checkpoint_store_bytes` / `CheckpointStoreConfig.validate()`, fail closed
+  on zero-sequence or unexpected `latest_snapshot()` errors during
+  `CheckpointStore` reopen, and expand randomized untrusted-frame
+  (`TSGB`/`TSMB`), height >= 3 `Fiba[T]` / `DabaLite[T]`, and concurrent
+  `Channel[T]` close/cancel/timeout/`.drop_oldest` TSan/LSan regression
+  coverage.
+
 ## 0.3.0
 
 - `flow.window`: add worst-case `O(1)` de-amortized sliding window aggregator
