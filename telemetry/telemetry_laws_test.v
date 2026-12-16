@@ -755,3 +755,197 @@ fn test_law_ac49_spool_v2_mixed_v1_replay_and_drop_oldest_oracle() {
 	_, more := cur.next(&bg, mut sp2)!
 	assert !more
 }
+
+fn law_recompute_tsgb_crc(mut raw []u8) {
+	if raw.len < gorilla_header_bytes {
+		return
+	}
+	write_u32_le(mut raw, 20, u32(0))
+	crc := gorilla_compute_crc32c(raw, raw.len)
+	write_u32_le(mut raw, 20, crc)
+}
+
+fn law_recompute_tsmb_crc(mut raw []u8) {
+	if raw.len < spool_block_header_bytes {
+		return
+	}
+	write_u32_le(mut raw, 44, u32(0))
+	crc := tsmb_compute_crc32c(raw)
+	write_u32_le(mut raw, 44, crc)
+}
+
+fn test_law_hardening_untrusted_tsgb_tsmb_randomized_fuzz_and_seek_parity() {
+	mut rng := LcgRng{
+		state: u64(0xfa22_2026_5151)
+	}
+	// Seed valid TSGB (gorilla + raw) blocks with multiple restart points
+	ts := [i64(1000), 1005, 1010, 1015, 2000, 2000, 2010, 2015, 3000, 3005, 3010, 3015]
+	vals := [20.0, 20.5, 20.5, 21.25, 22.0, -0.0, 21.75, 23.5, 24.0, 24.125, 24.25, 24.5]
+	defer {
+		unsafe {
+			ts.free()
+			vals.free()
+		}
+	}
+	pols := [GorillaFallbackPolicy.force_gorilla, .force_raw]!
+	mut out_ts := []i64{len: 256, cap: 256}
+	mut out_vals := []f64{len: 256, cap: 256}
+	mut seek_ts := []i64{len: 256, cap: 256}
+	mut seek_vals := []f64{len: 256, cap: 256}
+	defer {
+		unsafe {
+			out_ts.free()
+			out_vals.free()
+			seek_ts.free()
+			seek_vals.free()
+		}
+	}
+
+	for pol in pols {
+		mut gblk := encode_gorilla_block(ts, vals, GorillaConfig{
+			restart_interval: 4
+			fallback_policy:  pol
+		})!
+		mut seed := []u8{len: gblk.len(), cap: gblk.len()}
+		_ = gblk.copy_into(mut seed)!
+		gblk.destroy()
+
+		// Every truncated prefix 0 .. seed.len - 1 MUST fail closed with err_corrupt_spool (50211)
+		for cut := 0; cut < seed.len; cut++ {
+			sub := unsafe { seed[0..cut] }
+			if _ := decode_gorilla_block_into(sub, mut out_ts, mut out_vals) {
+				unsafe { seed.free() }
+				assert false
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				assert code == err_corrupt_spool
+			}
+		}
+
+		// 200 randomized untrusted-frame mutations (raw bit flips + CRC-recomputed semantic corruption)
+		mut m := []u8{len: seed.len, cap: seed.len}
+		for iter := 0; iter < 200; iter++ {
+			for b_i := 0; b_i < seed.len; b_i++ {
+				m[b_i] = seed[b_i]
+			}
+			flips := 1 + rng.next_int(3)
+			for _ in 0 .. flips {
+				pos := 4 + rng.next_int(m.len - 4)
+				m[pos] ^= u8(1 + rng.next_int(255))
+			}
+			if (iter % 2) == 0 {
+				law_recompute_tsgb_crc(mut m)
+			}
+			if hdr := decode_gorilla_block_into(m, mut out_ts, mut out_vals) {
+				// Any accepted frame MUST have bit-exact parity across seek_index and seek_timestamp!
+				assert hdr.count > 0 && hdr.count <= out_ts.len
+				mid := hdr.count / 2
+				got_idx := seek_gorilla_index_into(m, mid, mut seek_ts, mut seek_vals)!
+				assert got_idx == hdr.count - mid
+				for k := 0; k < got_idx; k++ {
+					assert seek_ts[k] == out_ts[mid + k]
+					assert math.f64_bits(seek_vals[k]) == math.f64_bits(out_vals[mid + k])
+				}
+				probe := out_ts[mid]
+				got_t := seek_gorilla_timestamp_into(m, probe, mut seek_ts, mut seek_vals)!
+				mut exp_t := 0
+				for k := 0; k < hdr.count; k++ {
+					if out_ts[k] >= probe {
+						assert seek_ts[exp_t] == out_ts[k]
+						assert math.f64_bits(seek_vals[exp_t]) == math.f64_bits(out_vals[k])
+						exp_t++
+					}
+				}
+				assert got_t == exp_t
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				assert code == err_corrupt_spool || code == err_invalid_input
+				// Rejected corrupt frames MUST also be rejected by both seeks (no silent partial accept!)
+				if code == err_corrupt_spool {
+					if _ := seek_gorilla_index_into(m, 0, mut seek_ts, mut seek_vals) {
+						assert false
+					} else {
+						sc := errors.code_of(err)
+						errors.destroy_error(err)
+						assert sc == err_corrupt_spool || sc == err_invalid_input
+					}
+					if _ := seek_gorilla_timestamp_into(m, min_i64, mut seek_ts, mut seek_vals) {
+						assert false
+					} else {
+						sc := errors.code_of(err)
+						errors.destroy_error(err)
+						assert sc == err_corrupt_spool || sc == err_invalid_input
+					}
+				}
+			}
+		}
+		unsafe {
+			m.free()
+			seed.free()
+		}
+	}
+
+	// Randomized TSMB v2 untrusted-frame fuzzing + every prefix truncation
+	mut samps := []Sample{cap: 6}
+	defer {
+		unsafe { samps.free() }
+	}
+	for i := 0; i < 6; i++ {
+		samps << new_sample(u64(i + 1), u32(i % 2), u64(10 + i), law_ts(i64(1000 + i * 5),
+			.manual), units.new_quantity(20.0 + f64(i) * 0.5, units.unit_celsius())!, .good)!
+	}
+	mut eblk := encode_sample_block_v2(samps, units.unit_celsius(), GorillaConfig{
+		restart_interval: 3
+		fallback_policy:  .force_gorilla
+	})!
+	mut tseed := []u8{len: eblk.len(), cap: eblk.len()}
+	_ = eblk.copy_into(mut tseed)!
+	eblk.destroy()
+	defer {
+		unsafe { tseed.free() }
+	}
+	for cut := 0; cut < tseed.len; cut++ {
+		sub := unsafe { tseed[0..cut] }
+		if mut sb := decode_sample_block(sub, units.unit_celsius()) {
+			sb.destroy()
+			assert false
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			assert code == err_corrupt_spool
+		}
+	}
+	mut tm := []u8{len: tseed.len, cap: tseed.len}
+	defer {
+		unsafe { tm.free() }
+	}
+	for iter := 0; iter < 300; iter++ {
+		for b_i := 0; b_i < tseed.len; b_i++ {
+			tm[b_i] = tseed[b_i]
+		}
+		flips := 1 + rng.next_int(3)
+		for _ in 0 .. flips {
+			pos := 4 + rng.next_int(tm.len - 4)
+			tm[pos] ^= u8(1 + rng.next_int(255))
+		}
+		if (iter % 2) == 0 {
+			law_recompute_tsmb_crc(mut tm)
+		}
+		if mut sb := decode_sample_block(tm, units.unit_celsius()) {
+			// Every accepted sample MUST satisfy finite-value and Sample.validate() invariants!
+			assert sb.len() > 0
+			for k := 0; k < sb.len(); k++ {
+				s := sb.at(k)!
+				s.validate()!
+			}
+			sb.destroy()
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			assert code == err_corrupt_spool || code == err_dimension_mismatch
+				|| code == err_invalid_config
+		}
+	}
+}

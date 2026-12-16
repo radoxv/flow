@@ -356,7 +356,7 @@ fn decode_tsmb_block(raw []u8, expected_unit units.Unit, check_max_records bool,
 	if !unit_bits_equal(u, expected_unit) {
 		return errors.new_literal(err_dimension_mismatch, .invalid_input, 'TSMB unit does not match canonical_unit')
 	}
-	g_len := int(read_u32_le(raw, 40))
+	g_len_u64 := u64(read_u32_le(raw, 40))
 	uniform_meta := (flags & tsmb_flag_uniform_meta) != 0
 	unit_stride_seq := (flags & tsmb_flag_unit_stride_seq) != 0
 
@@ -364,8 +364,8 @@ fn decode_tsmb_block(raw []u8, expected_unit units.Unit, check_max_records bool,
 	seq_bytes := if unit_stride_seq { 8 } else { n * 8 }
 	qual_bytes := (n + 3) / 4
 	expected_total := u64(spool_block_header_bytes) + u64(meta_bytes) + u64(seq_bytes) +
-		u64(qual_bytes) + u64(g_len)
-	if expected_total != u64(raw.len) || g_len < gorilla_header_bytes {
+		u64(qual_bytes) + g_len_u64
+	if expected_total != u64(raw.len) || g_len_u64 < u64(gorilla_header_bytes) {
 		return errors.new_literal(err_corrupt_spool, .corrupt, 'TSMB payload length mismatch')
 	}
 
@@ -397,6 +397,10 @@ fn decode_tsmb_block(raw []u8, expected_unit units.Unit, check_max_records bool,
 	}
 
 	g_slice := unsafe { raw[g_off..raw.len] }
+	g_inspected := inspect_gorilla_block(g_slice)!
+	if g_inspected.count != n {
+		return errors.new_literal(err_corrupt_spool, .corrupt, 'TSMB gorilla sample count mismatch')
+	}
 	mut out_ts := []i64{len: n, cap: n}
 	mut out_vals := []f64{len: n, cap: n}
 	defer {

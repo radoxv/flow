@@ -26,6 +26,9 @@ pub fn min_checkpoint_store_bytes(pipeline_id_len int, max_state_bytes u64) !u64
 		errors.destroy_error(err)
 		return errors.new_literal(err_overflow, .invalid_input, 'checkpoint frame size overflow')
 	}
+	if max_fckp > u64(max_u32) - u64(2) * u64(journal.record_overhead_bytes) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'checkpoint frame exceeds u32 record framing limit')
+	}
 	three_fckp := memory.checked_mul_u64(3, max_fckp) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_overflow, .invalid_input, 'checkpoint store size overflow')
@@ -497,28 +500,33 @@ fn init_checkpoint_store_from_journal(mut j journal.Journal, cfg CheckpointStore
 	mut rs := ReplayState{}
 	mut snap_seq := u64(0)
 
-	rep := j.recovery_report()
-	if rep.snapshot_seq > 0 || j.last_seq() > 0 {
-		mut snap_ok := true
-		mut snap := j.latest_snapshot() or {
-			snap_ok = false
-			errors.destroy_error(err)
-			journal.Snapshot{}
+	mut snap_ok := true
+	mut snap := j.latest_snapshot() or {
+		snap_ok = false
+		code := errors.code_of(err)
+		if code != journal.err_out_of_bounds {
+			return map_journal_error(err)
 		}
-		if snap_ok {
-			snap_seq = snap.at_seq()
-			mut decoded := decode_fckp(snap.payload_view(), snap_seq, cfg.pipeline_id,
-				cfg.delivery, cfg.max_state_bytes) or {
-				snap.destroy()
-				return err
-			}
+		errors.destroy_error(err)
+		journal.Snapshot{}
+	}
+	if snap_ok {
+		snap_seq = snap.at_seq()
+		if snap_seq == 0 {
 			snap.destroy()
-			rs.last_epoch = decoded.epoch_val
-			rs.last_offset = decoded.offset_val
-			rs.last_ckpt = decoded
-			rs.has_ckpt = true
-			rs.count = 1
+			return errors.new_literal(err_corrupt_checkpoint, .corrupt, 'checkpoint snapshot sequence must be >= 1')
 		}
+		mut decoded := decode_fckp(snap.payload_view(), snap_seq, cfg.pipeline_id, cfg.delivery,
+			cfg.max_state_bytes) or {
+			snap.destroy()
+			return err
+		}
+		snap.destroy()
+		rs.last_epoch = decoded.epoch_val
+		rs.last_offset = decoded.offset_val
+		rs.last_ckpt = decoded
+		rs.has_ckpt = true
+		rs.count = 1
 	}
 
 	has_marker := replay_checkpoint_records(mut j, cfg, mut rs, snap_seq) or {

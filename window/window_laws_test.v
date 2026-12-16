@@ -2106,3 +2106,217 @@ fn test_law_ac48_fiba_ooo_differential_oracle_and_structural_invariants() {
 		fb.destroy()
 	}
 }
+
+fn test_law_hardening_fiba_height_3_duplicates_reverse_and_daba_lite_stress() {
+	mut rng := Prng{
+		s: 0x4b48_2026_1216_3333
+	}
+	// 1. Fiba height >= 3 pure reverse (left-spine splits) + pure newest eviction (right-spine merges)
+	rev_cap := 1000
+	mut fb_rev := new_fiba[LawMat2](FibaConfig{ capacity: rev_cap }, law_mat2_mul) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut or_rev := []FibaOracleItem{cap: rev_cap + 4}
+	mut seq := u64(1)
+	for i := 0; i < 950; i++ {
+		ts := i64(50_000 - i)
+		m := LawMat2{
+			a00: (rng.next() % 71) + 1
+			a01: rng.next() % 71
+			a10: rng.next() % 71
+			a11: (rng.next() % 71) + 1
+		}
+		fb_rev.insert(ts, m) or {
+			errors.destroy_error(err)
+			fb_rev.destroy()
+			unsafe { or_rev.free() }
+			assert false
+			return
+		}
+		fiba_oracle_insert(mut or_rev, FibaOracleItem{ ts: ts, seq: seq, val: m })
+		seq++
+		if i % 150 == 0 {
+			fb_rev.verify_all_invariants(or_rev)
+		}
+	}
+	assert fb_rev.height >= 3
+	fb_rev.verify_all_invariants(or_rev)
+	for or_rev.len > 0 {
+		t := or_rev[or_rev.len - 1].ts
+		e := fb_rev.evict_timestamp(t) or {
+			errors.destroy_error(err)
+			fb_rev.destroy()
+			unsafe { or_rev.free() }
+			assert false
+			return
+		}
+		assert e.ts_ns == t && e.value == or_rev[or_rev.len - 1].val
+		fiba_oracle_delete_at(mut or_rev, or_rev.len - 1)
+		if or_rev.len % 150 == 0 {
+			fb_rev.verify_all_invariants(or_rev)
+		}
+	}
+	fb_rev.verify_all_invariants(or_rev)
+	unsafe { or_rev.free() }
+	fb_rev.destroy()
+
+	// 2. Fiba height >= 3 pure in-order + missing evict_timestamp + bulk evict_before + all-duplicate FIFO
+	in_cap := 1000
+	mut fb_in := new_fiba[LawMat2](FibaConfig{ capacity: in_cap }, law_mat2_mul) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut or_in := []FibaOracleItem{cap: in_cap + 4}
+	for i := 0; i < 950; i++ {
+		ts := if i < 200 {
+			i64(42)
+		} else if i == 200 {
+			min_i64
+		} else if i == 949 {
+			max_i64
+		} else {
+			i64(i * 10)
+		}
+		m := LawMat2{
+			a00: (rng.next() % 53) + 1
+			a01: rng.next() % 53
+			a10: rng.next() % 53
+			a11: (rng.next() % 53) + 1
+		}
+		fb_in.insert(ts, m) or {
+			errors.destroy_error(err)
+			fb_in.destroy()
+			unsafe { or_in.free() }
+			assert false
+			return
+		}
+		fiba_oracle_insert(mut or_in, FibaOracleItem{ ts: ts, seq: seq, val: m })
+		seq++
+	}
+	assert fb_in.height >= 3
+	fb_in.verify_all_invariants(or_in)
+	// Missing timestamp at leaf gap must fail closed leaving invariants untouched
+	if _ := fb_in.evict_timestamp(3505) {
+		fb_in.destroy()
+		unsafe { or_in.free() }
+		assert false
+		return
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		assert code == err_invalid_input
+	}
+	// Evict all 200 duplicate ts=42 entries in strict insertion order
+	for _ in 0 .. 200 {
+		mut first_idx := 0
+		for first_idx < or_in.len && or_in[first_idx].ts != 42 {
+			first_idx++
+		}
+		e := fb_in.evict_timestamp(42) or {
+			errors.destroy_error(err)
+			fb_in.destroy()
+			unsafe { or_in.free() }
+			assert false
+			return
+		}
+		assert e.ts_ns == 42 && e.value == or_in[first_idx].val
+		fiba_oracle_delete_at(mut or_in, first_idx)
+	}
+	fb_in.verify_all_invariants(or_in)
+	// Bulk evict_before collapsing height down and draining remaining via pop_oldest
+	ev_cnt := fb_in.evict_before(6000) or {
+		errors.destroy_error(err)
+		fb_in.destroy()
+		unsafe { or_in.free() }
+		assert false
+		return
+	}
+	mut exp_ev := 0
+	for or_in.len > 0 && or_in[0].ts < 6000 {
+		fiba_oracle_delete_at(mut or_in, 0)
+		exp_ev++
+	}
+	assert ev_cnt == exp_ev
+	fb_in.verify_all_invariants(or_in)
+	for or_in.len > 0 {
+		e := fb_in.pop_oldest() or {
+			errors.destroy_error(err)
+			fb_in.destroy()
+			unsafe { or_in.free() }
+			assert false
+			return
+		}
+		assert e.ts_ns == or_in[0].ts && e.value == or_in[0].val
+		fiba_oracle_delete_at(mut or_in, 0)
+	}
+	fb_in.verify_all_invariants(or_in)
+	unsafe { or_in.free() }
+	fb_in.destroy()
+
+	// 3. DabaLite ring-cursor wraparound stress across power-of-2 +/- 1 capacities
+	d_caps := [1, 2, 3, 4, 5, 8, 15, 16, 17, 31, 32, 33]!
+	for dcap in d_caps {
+		mut dl := new_daba_lite[LawMat2](DabaLiteConfig{ capacity: dcap }, law_mat2_mul) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		mut dq := []LawMat2{cap: dcap + 1}
+		for step := 0; step < 600; step++ {
+			r := rng.next() % 100
+			if r < 2 {
+				dl.clear()
+				dq.clear()
+			} else if (r < 56 && dq.len < dcap) || dq.len == 0 {
+				m := LawMat2{
+					a00: (rng.next() % 1000) + 1
+					a01: rng.next() % 1000
+					a10: rng.next() % 1000
+					a11: (rng.next() % 1000) + 1
+				}
+				dl.push(m) or {
+					errors.destroy_error(err)
+					dl.destroy()
+					unsafe { dq.free() }
+					assert false
+					return
+				}
+				dq << m
+			} else {
+				got := dl.pop() or {
+					errors.destroy_error(err)
+					dl.destroy()
+					unsafe { dq.free() }
+					assert false
+					return
+				}
+				assert got == dq[0]
+				for j := 1; j < dq.len; j++ {
+					dq[j - 1] = dq[j]
+				}
+				dq.pop()
+			}
+			assert dl.is_valid()
+			assert dl.len() == dq.len
+			if dq.len > 0 && (step % 4 == 0) {
+				mut exp := dq[0]
+				for j := 1; j < dq.len; j++ {
+					exp = law_mat2_mul(exp, dq[j])
+				}
+				got_q := dl.query() or {
+					errors.destroy_error(err)
+					dl.destroy()
+					unsafe { dq.free() }
+					assert false
+					return
+				}
+				assert got_q == exp
+			}
+		}
+		unsafe { dq.free() }
+		dl.destroy()
+	}
+}

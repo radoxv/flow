@@ -271,6 +271,9 @@ pub fn gorilla_max_encoded_bytes(count int, cfg GorillaConfig) !int {
 		return gorilla_header_bytes + count * 16
 	}
 	restarts := (count + cfg.restart_interval - 1) / cfg.restart_interval
+	if restarts > 65535 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'gorilla restart directory count exceeds u16 limit')
+	}
 	return gorilla_header_bytes + restarts * (gorilla_restart_entry_bytes + 16) + count * 20
 }
 
@@ -830,18 +833,87 @@ pub fn inspect_gorilla_block(raw []u8) !GorillaBlockHeader {
 	if stored_crc != actual_crc {
 		return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla block CRC32C mismatch')
 	}
+	first_ts_ns := i64(read_u64_le(raw, 24))
+	last_ts_ns := i64(read_u64_le(raw, 32))
+	if count == 1 && first_ts_ns != last_ts_ns {
+		return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla single-sample timestamp bounds mismatch')
+	}
+	if monotonic_ts && last_ts_ns < first_ts_ns {
+		return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla monotonic header timestamp bounds inverted')
+	}
 	if enc == .raw {
 		if restart_count != 0 || payload_u32 != u32(count * 16) {
 			return errors.new_literal(err_corrupt_spool, .corrupt, 'invalid raw gorilla block geometry')
+		}
+		raw_first := i64(read_u64_le(raw, gorilla_header_bytes))
+		raw_last := i64(read_u64_le(raw, gorilla_header_bytes + (count - 1) * 8))
+		if raw_first != first_ts_ns || raw_last != last_ts_ns {
+			return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla raw header timestamp bounds mismatch')
+		}
+		if monotonic_ts {
+			mut prev_t := raw_first
+			for i := 1; i < count; i++ {
+				t := i64(read_u64_le(raw, gorilla_header_bytes + i * 8))
+				if t < prev_t {
+					return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla raw block violates monotonic_ts header flag')
+				}
+				prev_t = t
+			}
 		}
 	} else {
 		expected_restarts := (count + restart_interval - 1) / restart_interval
 		if restart_count != expected_restarts || restart_count <= 0 {
 			return errors.new_literal(err_corrupt_spool, .corrupt, 'invalid gorilla restart_count')
 		}
-		dir_bytes := restart_count * gorilla_restart_entry_bytes
-		if int(payload_u32) < dir_bytes + restart_count * 8 {
+		dir_bytes := u64(restart_count) * u64(gorilla_restart_entry_bytes)
+		if u64(payload_u32) < dir_bytes + u64(restart_count) * u64(8) {
 			return errors.new_literal(err_corrupt_spool, .corrupt, 'truncated gorilla restart directory or segments')
+		}
+		stream_len := u64(payload_u32) - dir_bytes
+		mut expected_off := u64(0)
+		mut prev_dir_ts := i64(0)
+		for r := 0; r < restart_count; r++ {
+			dir_off := gorilla_header_bytes + r * gorilla_restart_entry_bytes
+			seg_rel_off := u64(read_u32_le(raw, dir_off))
+			seg_bit_len := u64(read_u32_le(raw, dir_off + 4))
+			ts0 := i64(read_u64_le(raw, dir_off + 8))
+			if seg_rel_off != expected_off {
+				return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla segment boundary mismatch')
+			}
+			seg_start := r * restart_interval
+			seg_end := if seg_start + restart_interval > count {
+				count
+			} else {
+				seg_start + restart_interval
+			}
+			seg_len := seg_end - seg_start
+			if seg_len == 1 && seg_bit_len != 0 {
+				return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla single-sample segment has non-zero bit length')
+			}
+			bit_bytes := (seg_bit_len + u64(7)) / u64(8)
+			seg_bytes := u64(8) + bit_bytes
+			if seg_bytes > stream_len - expected_off {
+				return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla segment offset out of bounds')
+			}
+			expected_off += seg_bytes
+			if r == 0 && ts0 != first_ts_ns {
+				return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla first segment timestamp mismatch')
+			}
+			if r == restart_count - 1 && seg_len == 1 && ts0 != last_ts_ns {
+				return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla final segment timestamp mismatch')
+			}
+			if monotonic_ts {
+				if r > 0 && ts0 < prev_dir_ts {
+					return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla restart directory violates monotonic_ts header flag')
+				}
+				if ts0 > last_ts_ns {
+					return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla restart timestamp exceeds header last_ts_ns')
+				}
+			}
+			prev_dir_ts = ts0
+		}
+		if expected_off != stream_len {
+			return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla trailing bytes after final segment')
 		}
 	}
 	return GorillaBlockHeader{
@@ -853,19 +925,19 @@ pub fn inspect_gorilla_block(raw []u8) !GorillaBlockHeader {
 		restart_count:    restart_count
 		payload_bytes:    int(payload_u32)
 		crc32c:           stored_crc
-		first_ts_ns:      i64(read_u64_le(raw, 24))
-		last_ts_ns:       i64(read_u64_le(raw, 32))
+		first_ts_ns:      first_ts_ns
+		last_ts_ns:       last_ts_ns
 	}
 }
 
 fn decode_gorilla_segment(raw []u8, hdr GorillaBlockHeader, seg_idx int, skip_in_seg int, mut out_ts []i64, mut out_vals []f64, out_base int) !int {
 	dir_bytes := hdr.restart_count * gorilla_restart_entry_bytes
 	stream_base := gorilla_header_bytes + dir_bytes
-	stream_len := hdr.payload_bytes - dir_bytes
+	stream_len := u64(hdr.payload_bytes - dir_bytes)
 
 	dir_off := gorilla_header_bytes + seg_idx * gorilla_restart_entry_bytes
-	seg_rel_off := int(read_u32_le(raw, dir_off))
-	seg_bit_len := int(read_u32_le(raw, dir_off + 4))
+	seg_rel_off_u64 := u64(read_u32_le(raw, dir_off))
+	seg_bit_len_u64 := u64(read_u32_le(raw, dir_off + 4))
 	ts0 := i64(read_u64_le(raw, dir_off + 8))
 
 	seg_start := seg_idx * hdr.restart_interval
@@ -874,22 +946,26 @@ fn decode_gorilla_segment(raw []u8, hdr GorillaBlockHeader, seg_idx int, skip_in
 		seg_end = hdr.count
 	}
 	seg_len := seg_end - seg_start
-	bit_bytes := (seg_bit_len + 7) / 8
-	if seg_rel_off < 0 || seg_rel_off + 8 + bit_bytes > stream_len {
+	bit_bytes_u64 := (seg_bit_len_u64 + u64(7)) / u64(8)
+	if seg_rel_off_u64 > stream_len || u64(8) + bit_bytes_u64 > stream_len - seg_rel_off_u64 {
 		return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla segment offset out of bounds')
 	}
+	seg_end_off_u64 := seg_rel_off_u64 + u64(8) + bit_bytes_u64
 	if seg_idx + 1 < hdr.restart_count {
-		next_off := int(read_u32_le(raw, dir_off + gorilla_restart_entry_bytes))
-		if seg_rel_off + 8 + bit_bytes != next_off {
+		next_off := u64(read_u32_le(raw, dir_off + gorilla_restart_entry_bytes))
+		if seg_end_off_u64 != next_off {
 			return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla segment boundary mismatch')
 		}
-	} else if seg_rel_off + 8 + bit_bytes != stream_len {
+	} else if seg_end_off_u64 != stream_len {
 		return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla trailing bytes after final segment')
 	}
-	if seg_idx == 0 && seg_rel_off != 0 {
+	if seg_idx == 0 && seg_rel_off_u64 != 0 {
 		return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla first segment offset must be zero')
 	}
 
+	seg_rel_off := int(seg_rel_off_u64)
+	seg_bit_len := int(seg_bit_len_u64)
+	bit_bytes := int(bit_bytes_u64)
 	abs_off := stream_base + seg_rel_off
 	v0_bits := read_u64_le(raw, abs_off)
 	mut br := new_gorilla_bit_reader(raw, abs_off + 8, abs_off + 8 + bit_bytes, seg_bit_len)
@@ -986,6 +1062,9 @@ fn decode_gorilla_segment(raw []u8, hdr GorillaBlockHeader, seg_idx int, skip_in
 				}
 			}
 		}
+		if hdr.monotonic_ts && cur_ts < prev_ts {
+			return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla block violates monotonic_ts header flag')
+		}
 		prev_ts = cur_ts
 
 		mut cur_bits := prev_bits
@@ -1025,7 +1104,35 @@ fn decode_gorilla_segment(raw []u8, hdr GorillaBlockHeader, seg_idx int, skip_in
 	}
 
 	br.verify_segment_end()!
+	if seg_idx + 1 < hdr.restart_count {
+		if hdr.monotonic_ts {
+			next_ts0 := i64(read_u64_le(raw, dir_off + gorilla_restart_entry_bytes + 8))
+			if prev_ts > next_ts0 {
+				return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla block violates monotonic_ts across segment boundary')
+			}
+		}
+	} else if prev_ts != hdr.last_ts_ns {
+		return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla header timestamp bounds mismatch')
+	}
 	return written
+}
+
+fn verify_gorilla_segments(raw []u8, hdr GorillaBlockHeader) ! {
+	if hdr.encoding != .gorilla {
+		return
+	}
+	mut empty_ts := []i64{}
+	mut empty_vals := []f64{}
+	for r := 0; r < hdr.restart_count; r++ {
+		seg_start := r * hdr.restart_interval
+		seg_end := if seg_start + hdr.restart_interval > hdr.count {
+			hdr.count
+		} else {
+			seg_start + hdr.restart_interval
+		}
+		seg_len := seg_end - seg_start
+		_ = decode_gorilla_segment(raw, hdr, r, seg_len, mut empty_ts, mut empty_vals, 0)!
+	}
 }
 
 // decode_gorilla_block_into decodes a verified TSGB v2 block into caller-supplied
@@ -1039,33 +1146,18 @@ pub fn decode_gorilla_block_into(raw []u8, mut out_ts []i64, mut out_vals []f64)
 		mut ts_off := gorilla_header_bytes
 		mut val_off := gorilla_header_bytes + hdr.count * 8
 		for i := 0; i < hdr.count; i++ {
-			t := i64(read_u64_le(raw, ts_off))
-			if hdr.monotonic_ts && i > 0 && t < out_ts[i - 1] {
-				return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla raw block violates monotonic_ts header flag')
-			}
-			out_ts[i] = t
+			out_ts[i] = i64(read_u64_le(raw, ts_off))
 			out_vals[i] = math.f64_from_bits(read_u64_le(raw, val_off))
 			ts_off += 8
 			val_off += 8
 		}
-		if out_ts[0] != hdr.first_ts_ns || out_ts[hdr.count - 1] != hdr.last_ts_ns {
-			return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla header timestamp bounds mismatch')
-		}
 		return hdr
 	}
 
+	verify_gorilla_segments(raw, hdr)!
 	mut written := 0
 	for r := 0; r < hdr.restart_count; r++ {
-		prev_written := written
 		w := decode_gorilla_segment(raw, hdr, r, 0, mut out_ts, mut out_vals, written)!
-		if hdr.monotonic_ts {
-			for k := 0; k < w; k++ {
-				idx := prev_written + k
-				if idx > 0 && out_ts[idx] < out_ts[idx - 1] {
-					return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla block violates monotonic_ts header flag')
-				}
-			}
-		}
 		written += w
 	}
 	if written != hdr.count {
@@ -1115,9 +1207,10 @@ pub fn decode_gorilla_block(raw []u8) !GorillaDecodedBlock {
 	}
 }
 
-// seek_gorilla_index_into jumps to the restart point covering start_index in O(1)
-// and decodes samples [start_index .. count) into out_ts/out_vals, returning the
-// number of samples written.
+// seek_gorilla_index_into locates the restart segment covering start_index via
+// the restart directory, verifies block integrity (CRC32C + all segments, O(N))
+// before mutating destinations, and decodes samples [start_index .. count) into
+// out_ts/out_vals, returning the number of samples written.
 pub fn seek_gorilla_index_into(raw []u8, start_index int, mut out_ts []i64, mut out_vals []f64) !int {
 	hdr := inspect_gorilla_block(raw)!
 	if start_index < 0 || start_index >= hdr.count {
@@ -1138,6 +1231,7 @@ pub fn seek_gorilla_index_into(raw []u8, start_index int, mut out_ts []i64, mut 
 		}
 		return rem
 	}
+	verify_gorilla_segments(raw, hdr)!
 	start_seg := start_index / hdr.restart_interval
 	skip_in_seg := start_index % hdr.restart_interval
 	mut written := 0
@@ -1151,8 +1245,9 @@ pub fn seek_gorilla_index_into(raw []u8, start_index int, mut out_ts []i64, mut 
 
 // seek_gorilla_timestamp_into decodes all samples with ts_ns >= min_ts_ns into
 // out_ts/out_vals, returning the number of matching samples written.
-// Uses O(log R) binary search over the restart directory when monotonic_ts is true
-// (or O(log N) binary search in raw mode) and scans safely when non-monotonic.
+// Locates the starting segment via binary search over the restart directory when
+// monotonic_ts is true (or over raw timestamps), while verifying CRC32C and full
+// block integrity (O(N)) before mutating caller destinations.
 pub fn seek_gorilla_timestamp_into(raw []u8, min_ts_ns i64, mut out_ts []i64, mut out_vals []f64) !int {
 	hdr := inspect_gorilla_block(raw)!
 	if hdr.encoding == .raw {
@@ -1189,13 +1284,23 @@ pub fn seek_gorilla_timestamp_into(raw []u8, min_ts_ns i64, mut out_ts []i64, mu
 			}
 			return rem
 		}
+		mut total_matches := 0
+		for i := 0; i < hdr.count; i++ {
+			t := i64(read_u64_le(raw, gorilla_header_bytes + i * 8))
+			if t >= min_ts_ns {
+				total_matches++
+			}
+		}
+		if total_matches == 0 {
+			return 0
+		}
+		if out_ts.len < total_matches || out_vals.len < total_matches {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'destination slices too small for gorilla timestamp seek')
+		}
 		mut matched := 0
 		for i := 0; i < hdr.count; i++ {
 			t := i64(read_u64_le(raw, gorilla_header_bytes + i * 8))
 			if t >= min_ts_ns {
-				if matched >= out_ts.len || matched >= out_vals.len {
-					return errors.new_literal(err_invalid_input, .invalid_input, 'destination slices too small for gorilla timestamp seek')
-				}
 				out_ts[matched] = t
 				out_vals[matched] = math.f64_from_bits(read_u64_le(raw, gorilla_header_bytes +
 					hdr.count * 8 + i * 8))
@@ -1206,6 +1311,7 @@ pub fn seek_gorilla_timestamp_into(raw []u8, min_ts_ns i64, mut out_ts []i64, mu
 	}
 
 	if hdr.monotonic_ts {
+		verify_gorilla_segments(raw, hdr)!
 		if min_ts_ns > hdr.last_ts_ns {
 			return 0
 		}
@@ -1236,11 +1342,6 @@ pub fn seek_gorilla_timestamp_into(raw []u8, min_ts_ns i64, mut out_ts []i64, mu
 		}
 		w0 := decode_gorilla_segment(raw, hdr, start_seg, 0, mut seg_ts_buf, mut seg_val_buf,
 			0)!
-		for i := 1; i < w0; i++ {
-			if seg_ts_buf[i] < seg_ts_buf[i - 1] {
-				return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla block violates monotonic_ts header flag')
-			}
-		}
 		mut first_match := w0
 		for i := 0; i < w0; i++ {
 			if seg_ts_buf[i] >= min_ts_ns {
@@ -1263,20 +1364,13 @@ pub fn seek_gorilla_timestamp_into(raw []u8, min_ts_ns i64, mut out_ts []i64, mu
 			written++
 		}
 		for r := start_seg + 1; r < hdr.restart_count; r++ {
-			prev_written := written
 			w := decode_gorilla_segment(raw, hdr, r, 0, mut out_ts, mut out_vals, written)!
-			for k := 0; k < w; k++ {
-				idx := prev_written + k
-				if idx > 0 && out_ts[idx] < out_ts[idx - 1] {
-					return errors.new_literal(err_corrupt_spool, .corrupt, 'gorilla block violates monotonic_ts header flag')
-				}
-			}
 			written += w
 		}
 		return written
 	}
 
-	// Non-monotonic fallback: decode full block and filter.
+	// Non-monotonic fallback: decode full block and filter atomically.
 	mut all_ts := []i64{len: hdr.count, cap: hdr.count}
 	mut all_vals := []f64{len: hdr.count, cap: hdr.count}
 	defer {
@@ -1286,12 +1380,21 @@ pub fn seek_gorilla_timestamp_into(raw []u8, min_ts_ns i64, mut out_ts []i64, mu
 		}
 	}
 	_ = decode_gorilla_block_into(raw, mut all_ts, mut all_vals)!
+	mut total_matches := 0
+	for i := 0; i < hdr.count; i++ {
+		if all_ts[i] >= min_ts_ns {
+			total_matches++
+		}
+	}
+	if total_matches == 0 {
+		return 0
+	}
+	if out_ts.len < total_matches || out_vals.len < total_matches {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'destination slices too small for gorilla timestamp seek')
+	}
 	mut matched := 0
 	for i := 0; i < hdr.count; i++ {
 		if all_ts[i] >= min_ts_ns {
-			if matched >= out_ts.len || matched >= out_vals.len {
-				return errors.new_literal(err_invalid_input, .invalid_input, 'destination slices too small for gorilla timestamp seek')
-			}
 			out_ts[matched] = all_ts[i]
 			out_vals[matched] = all_vals[i]
 			matched++
