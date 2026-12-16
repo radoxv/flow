@@ -22,14 +22,14 @@ flow.v                          # Layer 0: root module `flow` (version, error co
 channel.v                       # Layer 0: bounded concurrent Channel[T] + BackpressurePolicy
 pipeline.v                      # Layer 0: zero-boxing SourceRef, StageRef, BatchSinkRef, fused/channel pipelines
 checkpoint.v                    # Layer 0: CheckpointStore backed by storage.journal (at_most_once / at_least_once)
-window/                         # Layer 0: `flow.window` (WindowSpan, WatermarkTracker, WindowEngine, StatsAggregate, IntAggregate, Swag[T])
-telemetry/                      # Layer 1: `flow.telemetry` (V6 `telemetry`: Sample, SampleBatch, SensorRef, TelemetrySpool, TelemetryWindow)
+window/                         # Layer 0: `flow.window` (WindowSpan, WatermarkTracker, WindowEngine, StatsAggregate, IntAggregate, Swag[T], DabaLite[T], Fiba[T])
+telemetry/                      # Layer 1: `flow.telemetry` (V6 `telemetry`: Sample, SampleBatch, SensorRef, TelemetrySpool v1/v2, Gorilla v2 codec, TelemetryWindow)
 docs/
   architecture.md               # This document
   api-design.md                 # Design Standard 0.2 rules and API review checklist
   ownership-lifetime.md         # GC default & -gc none ownership, concurrency, delivery & durability, error atomicity
   laws.md                       # Mathematical laws and independent oracles per module
-  contract.md                   # DRIFT 0.3 assurance boundary and 34-case scenario registry
+  contract.md                   # DRIFT 0.3 assurance boundary and 41-case scenario registry
   testing.md                    # Verification gates (unit, laws, crash/corruption, LSan, TSan, vlint, DRIFT)
   governance.md                 # Owner-controlled DRIFT governance activation
   evidence.md                   # Evidence capture and reproducibility
@@ -38,7 +38,7 @@ docs/
 .drift/
   config.toml                   # Area configuration (owner approval required)
   profiles/flow-api@1.toml      # Typed domain profile
-  contracts/flow-*.toml         # 3 behavioural contracts (34 cases total)
+  contracts/flow-*.toml         # 3 behavioural contracts (41 cases total)
 vlint.toml                      # Fail-closed schema v2 policy (gc_none = true, v_version = "0.5.3")
 examples/basic/                 # Compilable runnable tour across all 3 modules
 tools/                          # Dev-only scripts, tools/v-commit, and tools/drift/ (bridge, tests, runners)

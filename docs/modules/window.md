@@ -32,7 +32,7 @@
      regresses (`max(global_prev, min_{active} wm_s)`). If all sources become
      idle after a global watermark was established, `current()` holds
      `global_prev`.
-3. **Associative Monoid Aggregators & Two-Stack SWAG:**
+3. **Associative Monoid Aggregators, Two-Stack SWAG, DABA Lite & FiBA:**
    - `StatsAggregate`: zero-heap value wrapper combining `kernels.stats.Moments`
      and `kernels.numeric.Accumulator` (Neumaier compensated sum), staging both
      updates before committing so overflow/NaN under `.reject` leaves state
@@ -60,6 +60,25 @@
      operators must allow reassociation tolerance). On V 0.5.3 `-gc none`,
      isolate narrow-scalar (`bool`/`u8`/`i32`) `query()`/`pop()` Result unwraps
      into helper functions without `defer` (`vlang/v#33658`).
+   - `DabaLite[T]`: bounded de-amortized worst-case `O(1)` Sliding Window
+     Aggregator backed by two preallocated `memory.Buffer[T]` rings (`vals`,
+     `aggs`; 33% less memory than `Swag[T]`, 0 post-init allocations) providing
+     worst-case `<= 1` combine per `pop()`, `<= 2` combines per `push()`, and
+     `<= 2` combines per `query()`, eliminating `Swag[T]`'s `O(W)` back-to-front
+     transfer spikes on full windows while preserving exact oldest-to-newest
+     non-commutative `CombineFn[T]` parity. Same value-type `T`, associativity,
+     and narrow-scalar Result-unwrap rules as `Swag[T]`.
+   - `Fiba[T]`: bounded Finger B+-Tree Aggregator backed by flat preallocated
+     leaf/internal pools (`0` post-init allocations, no fixed-size arrays in
+     generic structs) with disjoint left/right finger spines, supporting
+     out-of-order `insert(ts_ns, val)` and `evict_timestamp(ts_ns)` in
+     `O(log d)` time where `d` is out-of-order distance from the nearest finger
+     (amortized `O(1)` for in-order arrivals and left-finger evictions via
+     `pop_oldest()`/`evict_before(cutoff_ns)`), `O(1)` worst-case total
+     `query()` (`<= 4` combines), and `O(log n)` half-open `query_range(start_ns,
+     end_ns)` over arbitrary total associative `CombineFn[T]` operators in exact
+     ascending `(ts_ns, insertion_seq)` order. Same value-type `T`,
+     associativity, and narrow-scalar Result-unwrap rules as `Swag[T]`.
 4. **Windowed Aggregation Engine (`WindowEngine`):** supports `.tumbling`,
    `.sliding` (`0 < slide <= size`), and keyed `.session` (`session_gap > 0`,
    stable monotonic `session_id`, overlapping merge `[s1, e1) ∪ [s2, e2)` iff
@@ -217,6 +236,55 @@ pub fn (mut s Swag[T]) pop() !T
 pub fn (s &Swag[T]) query() !T
 pub fn (mut s Swag[T]) clear()
 pub fn (mut s Swag[T]) destroy()
+
+pub struct DabaLiteConfig {
+pub:
+	capacity int
+}
+pub fn (c DabaLiteConfig) validate() !
+
+pub struct DabaLite[T] { ... }
+pub fn new_daba_lite[T](cfg DabaLiteConfig, combine CombineFn[T]) !DabaLite[T]
+pub fn (d &DabaLite[T]) is_valid() bool
+pub fn (d &DabaLite[T]) len() int
+pub fn (d &DabaLite[T]) cap() int
+pub fn (d &DabaLite[T]) is_empty() bool
+pub fn (d &DabaLite[T]) is_full() bool
+pub fn (mut d DabaLite[T]) push(item T) !
+pub fn (mut d DabaLite[T]) pop() !T
+pub fn (d &DabaLite[T]) query() !T
+pub fn (mut d DabaLite[T]) clear()
+pub fn (mut d DabaLite[T]) destroy()
+
+pub struct FibaConfig {
+pub:
+	capacity int
+}
+pub fn (c FibaConfig) validate() !
+
+pub struct FibaEntry[T] {
+pub:
+	ts_ns i64
+	value T
+}
+
+pub struct Fiba[T] { ... }
+pub fn new_fiba[T](cfg FibaConfig, combine CombineFn[T]) !Fiba[T]
+pub fn (f &Fiba[T]) is_valid() bool
+pub fn (f &Fiba[T]) len() int
+pub fn (f &Fiba[T]) cap() int
+pub fn (f &Fiba[T]) is_empty() bool
+pub fn (f &Fiba[T]) is_full() bool
+pub fn (mut f Fiba[T]) insert(ts_ns i64, val T) !
+pub fn (mut f Fiba[T]) pop_oldest() !FibaEntry[T]
+pub fn (mut f Fiba[T]) evict_before(cutoff_ns i64) !int
+pub fn (mut f Fiba[T]) evict_timestamp(ts_ns i64) !FibaEntry[T]
+pub fn (f &Fiba[T]) peek_oldest() !FibaEntry[T]
+pub fn (f &Fiba[T]) peek_newest() !FibaEntry[T]
+pub fn (f &Fiba[T]) query() !T
+pub fn (f &Fiba[T]) query_range(start_ns i64, end_ns i64) !T
+pub fn (mut f Fiba[T]) clear()
+pub fn (mut f Fiba[T]) destroy()
 
 pub struct WindowConfig {
 pub:

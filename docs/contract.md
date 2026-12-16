@@ -6,9 +6,9 @@ contracts (pins in `tools/drift/cli-version` and `tools/drift/revision`).
 approved contracts. `.drift/config.toml` and all 3 contracts are verified via
 `make drift-gate` (requiring current owner approval on every contract).
 
-## Contract Plan (3 Modules / 34 Cases)
+## Contract Plan (3 Modules / 41 Cases)
 
-All 3 contracts (`flow-core`: 10 cases, `flow-window`: 14 cases, `flow-telemetry`: 10 cases) use the typed `flow-api@1` profile
+All 3 contracts (`flow-core`: 10 cases, `flow-window`: 18 cases, `flow-telemetry`: 13 cases) use the typed `flow-api@1` profile
 (`.drift/profiles/flow-api@1.toml`), where:
 - Every case has explicit `when.*` inputs and its exact scenario and slot
   mapping documented in the registry below (DRIFT 0.3 canonical TOML forbids
@@ -22,10 +22,10 @@ All 3 contracts (`flow-core`: 10 cases, `flow-window`: 14 cases, `flow-telemetry
 | Contract file | Module | Code binding | Cases |
 |---|---|---|---:|
 | `.drift/contracts/flow-core.toml` | `flow` | `*.v` | 10 |
-| `.drift/contracts/flow-window.toml` | `flow.window` | `window/*.v` | 14 |
-| `.drift/contracts/flow-telemetry.toml` | `flow.telemetry` | `telemetry/*.v` | 10 |
+| `.drift/contracts/flow-window.toml` | `flow.window` | `window/*.v` | 18 |
+| `.drift/contracts/flow-telemetry.toml` | `flow.telemetry` | `telemetry/*.v` | 13 |
 
-## Case Scenario & Slot Mapping Registry (34 Cases)
+## Case Scenario & Slot Mapping Registry (41 Cases)
 
 ### `flow-core`
 
@@ -56,6 +56,10 @@ All 3 contracts (`flow-core`: 10 cases, `flow-window`: 14 cases, `flow-telemetry
 - **`watermark-tree-extreme-bounds-and-idle-churn`:** 5-source `WatermarkTracker` (`max_out_of_orderness = 0`, `.clamp_monotonic`) observes `min_i64`, `0`, and `max_i64` across non-power-of-two sources -> establishes `min_i64` (`bool_output = true`), idling source 0 advances to `int_output = 0`, idling source 1 advances to `max_i64`, idling all sources and reactivating lagging source 0 holds `max_i64` monotonically (`bool_secondary = true`, `int_secondary = 5`, `text_output = "-9223372036854775808:9223372036854775807"`).
 - **`swag-noncommutative-fifo-and-transfer`:** `Swag` (`cap = when.int_limit (4)`) over exact 2×2 matrices mod `1_000_000_007`: push `A, B, C`, pop `A` (triggers back->front transfer), push `D`, query `front_agg ⊗ back_agg = (B * C) * D` -> `items = [10, 11, 40, 41]`, `int_output = 10`, matching left-to-right oracle and differing from reversed `D * (B * C)` (`bool_output = true`); non-invertible `min`/`max` `Swag[i64]` evicting old min yields `int_secondary = 10`, `int_tertiary = 20`, and `clear()` resets to empty (`bool_secondary = true`).
 - **`swag-bounds-empty-full-and-uninit-rejected`:** `SwagConfig{ capacity: 0 }` fails `int_output = 50101` (`err_invalid_config`), zero-value `Swag[i64]{}.push(1)` fails `int_secondary = 50102` (`err_uninitialized`), empty `query()`/`pop()` fail `int_tertiary = 50111` (`err_empty_window`, `bool_output = true`), and pushing past `cap = when.int_limit (2)` fails atomically `50107` (`.limit_exceeded`) leaving `len() == 2` and `query() == 10` (`bool_secondary = true`).
+- **`daba-lite-noncommutative-fifo-and-worst-case-bounds`:** `DabaLite` (`cap = when.int_limit (4)`) over exact 2×2 matrices mod `1_000_000_007`: push `A, B, C`, pop `A`, push `D`, query `(B * C) * D` -> `items = [10, 11, 40, 41]`, `int_output = 10` (`bool_output = true`, matching left-to-right oracle and differing from reversed `D * (B * C)`); across `W = 64` full-window sliding, worst-case per-op combines satisfy `int_secondary = max_pop (1)`, `int_tertiary = max_push (2)`, and `max_query <= 2` (`bool_secondary = true`).
+- **`daba-lite-bounds-empty-full-and-uninit-rejected`:** `DabaLiteConfig{ capacity: 0 }` fails `int_output = 50101`, zero-value `DabaLite[i64]{}.push(1)` fails `int_secondary = 50102`, empty `query()`/`pop()` fail `int_tertiary = 50111` (`bool_output = true`), and pushing past `cap = when.int_limit (2)` fails atomically `50107` (`.limit_exceeded`) preserving existing elements (`bool_secondary = true`).
+- **`fiba-out-of-order-noncommutative-eviction-and-range`:** `Fiba` (`cap = when.int_limit (8)`) over exact 2×2 matrices mod `1_000_000_007`: out-of-order inserts `(300, C), (100, A), (200, B), (200, D)` preserve exact ascending `(ts_ns, arrival_seq)` order, `query_range(200, 300)` returns `B * D` (`items = [4, 5, 14, 16]`, differing from `D * B`), `evict_timestamp(200)` removes earliest duplicate `B` (`bool_output = true`), and `evict_before(200)` removes `int_output = 1` entry leaving `int_secondary = 2` entries starting at `int_tertiary = 200` with aggregate `D * C` (`bool_secondary = true`).
+- **`fiba-bounds-empty-full-missing-and-uninit-rejected`:** `FibaConfig{ capacity: 0 }` fails `int_output = 50101`, zero-value `Fiba[i64]{}.insert(1, 1)` fails `int_secondary = 50102`, empty `query()` fails `int_tertiary = 50111`, invalid range `query_range(20, 20)` and missing `evict_timestamp(999)` fail `50108` (`bool_output = true`), and inserting past `cap = when.int_limit (2)` fails atomically `50107` (`.limit_exceeded`) preserving sorted eviction order (`bool_secondary = true`).
 
 ### `flow-telemetry`
 
@@ -69,3 +73,6 @@ All 3 contracts (`flow-core`: 10 cases, `flow-window`: 14 cases, `flow-telemetry
 - **`spool-ack-compact-and-corrupt-fail-closed`:** append 3 samples (`Sample.seq = [11, 12, 13]`) under `.strict_fail`, pass 2nd `SpoolMeta.journal_seq` to `ack_up_to(...)`, call `compact_acked()`, reopen under `.strict_fail` -> unacked cursor yields `items = [13]` (`int_output = acked_seq (2)`); flipping byte offset `when.int_arg (50)` in exported bytes and reopening under `.strict_fail` fails `50211` (`.corrupt`, `bool_output = true`).
 - **`telemetry-window-mixed-unit-aggregation-and-late`:** `TelemetryWindow` (`canonical_unit = unit_celsius()`, `.good_only`, 10s tumbling, `LatePolicy.fail`): accept `(sensor=1, ch=0, 20.0 C, t=2s)`, `(sensor=1, ch=0, 303.15 K = 30.0 C, t=6s)`, `(sensor=1, ch=1, 80.0 C, t=4s)` (separate channel must not mix into ch=0!), and `(sensor=1, ch=0, 100.0 C, .bad, t=5s)` (filtered); advance watermark to `10s` -> ch=0 window has `int_output = count (2)`, `int_secondary = int(mean) (25)`, `int_tertiary = filtered_quality (1)`, `bool_output = (ch=1 emitted separately with mean == 80.0)`; late sample at `t=3s` fails `50214` (`.conflict`, `err_late_sample`).
 - **`telemetry-unset-policy-and-zero-value-rejected`:** `SpoolConfig` with `.unset` loss policy fails `50201` (`.invalid_input`), and zero-value `TelemetrySpool{}.append(s)` fails `int_output = 50202` (`err_uninitialized`).
+- **`gorilla-v2-bit-exact-compression-fallback-and-seek`:** regular `when.int_input (128)`-sample series with `restart_interval = when.int_arg (16)` encodes as `.gorilla` (>4× compression), round-trips bit-exact, and `seek_gorilla_index_into(96)` / `seek_gorilla_timestamp_into` return `int_output = 32` exact samples (`bool_output = true`); special IEEE-754 patterns (`+0.0`, `-0.0`, `+/-Inf`, NaN payload `0x7ff8000012345678`) + `min_i64`/`max_i64` timestamps round-trip bit-exact under `.force_gorilla`; incompressible random block automatically falls back to `.raw` (`int_secondary = 128`, `int_tertiary = 2`, `bool_secondary = true`).
+- **`gorilla-v2-corrupt-and-unset-policy-fail-closed`:** `.unset` `GorillaFallbackPolicy` and `restart_interval = 0` fail `int_output = 50201` (`bool_output = true`); truncated `TSGB` v2 block fails `int_secondary = 50211`, and flipping byte `when.int_arg (44)` fails CRC32C with `50211` (`.corrupt`, `bool_secondary = true`).
+- **`spool-v2-tsmb-backward-compat-v1-and-finite-reject`:** 2 legacy v1 `TSMP` records (`[1, 2]`) reopened under `SpoolBlockConfig` + 1 v2 `TSMB` Gorilla block (`[10, 11, 12]` in Kelvin converted to Celsius) replay all `int_output = 5` samples in exact order (`items = [1, 2, 10, 11, 12]`, `int_secondary = 3` retained records, `bool_output = true`); crafted `TSMB` carrying a valid raw `TSGB` with NaN preserves exact NaN bits on `decode_gorilla_block` (`bool_secondary = true`) while `decode_sample_block` fails closed `50211` (`.corrupt`) enforcing HEAD's finite spool contract.

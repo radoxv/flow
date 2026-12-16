@@ -534,3 +534,224 @@ fn test_law_spool_random_ack_compact_oracle() {
 	}
 	assert got_seqs == exp_unacked
 }
+
+fn test_law_ac49_gorilla_v2_bit_exact_and_seek_oracle() {
+	mut rng := LcgRng{
+		state: u64(0x4949_2026)
+	}
+	sizes := [1, 2, 3, 15, 16, 17, 63, 64, 65, 130]!
+	intervals := [1, 4, 16, 64]!
+	pols := [GorillaFallbackPolicy.auto_raw, .force_gorilla, .force_raw]!
+
+	for n in sizes {
+		mut ts := []i64{len: n, cap: n}
+		mut vals := []f64{len: n, cap: n}
+		mut out_ts := []i64{len: n, cap: n}
+		mut out_vals := []f64{len: n, cap: n}
+		for regime := 0; regime < 5; regime++ {
+			mut cur_t := i64(1_000_000_000)
+			for i := 0; i < n; i++ {
+				match regime {
+					0 {
+						// Regular monotonic timestamps + smooth quantized floats
+						cur_t += 1_000_000_000
+						ts[i] = cur_t
+						vals[i] = 20.0 + f64(i % 13) * 0.125
+					}
+					1 {
+						// Monotonic timestamps with long duplicate runs straddling restart boundaries
+						if i > 0 && (i % 11) == 0 {
+							cur_t += 500_000
+						}
+						ts[i] = cur_t
+						vals[i] = f64(i) * 0.5
+					}
+					2 {
+						// Jittered monotonic timestamps + noisy floats
+						cur_t += 1_000_000 + i64(rng.next_int(5000))
+						ts[i] = cur_t
+						vals[i] = f64(rng.next_int(10000)) * 0.001 - 5.0
+					}
+					3 {
+						// Non-monotonic timestamps + special IEEE-754 bit patterns (-0.0, Inf, NaN)
+						ts[i] = if i % 4 == 0 {
+							min_i64
+						} else if i % 4 == 1 {
+							max_i64
+						} else {
+							i64(rng.next_int(100_000)) - 50_000
+						}
+						vals[i] = match i % 5 {
+							0 { math.f64_from_bits(u64(0x8000_0000_0000_0000)) }
+							1 { math.f64_from_bits(u64(0x7ff0_0000_0000_0000)) }
+							2 { math.f64_from_bits(u64(0x7ff8_0000_0000_0000) | u64(i + 1)) }
+							3 { math.f64_from_bits(u64(0x0000_0000_0000_0001) + u64(i)) }
+							else { f64(i) * -1.5 }
+						}
+					}
+					else {
+						// Pure random incompressible u64 bits
+						r1 := (u64(rng.next_u32()) << 32) | u64(rng.next_u32())
+						r2 := (u64(rng.next_u32()) << 32) | u64(rng.next_u32())
+						ts[i] = i64(r1)
+						vals[i] = math.f64_from_bits(r2)
+					}
+				}
+			}
+
+			for iv in intervals {
+				for pol in pols {
+					cfg := GorillaConfig{
+						restart_interval: iv
+						fallback_policy:  pol
+					}
+					max_b := gorilla_max_encoded_bytes(n, cfg)!
+					mut dst := []u8{len: max_b, cap: max_b}
+					res := encode_gorilla_block_into(ts, vals, cfg, mut dst)!
+					if pol == .auto_raw {
+						assert res.bytes_written <= gorilla_raw_block_bytes(n)!
+					}
+					raw_view := unsafe { dst[0..res.bytes_written] }
+					hdr := decode_gorilla_block_into(raw_view, mut out_ts, mut out_vals)!
+					assert hdr.count == n
+					for i := 0; i < n; i++ {
+						assert out_ts[i] == ts[i]
+						assert math.f64_bits(out_vals[i]) == math.f64_bits(vals[i])
+					}
+					// Seek index oracle at midpoint
+					mid := n / 2
+					got_idx := seek_gorilla_index_into(raw_view, mid, mut out_ts, mut out_vals)!
+					assert got_idx == n - mid
+					for i := 0; i < got_idx; i++ {
+						assert out_ts[i] == ts[mid + i]
+						assert math.f64_bits(out_vals[i]) == math.f64_bits(vals[mid + i])
+					}
+					// Seek timestamp oracle vs independent linear scan
+					probe_ts := ts[mid]
+					got_t := seek_gorilla_timestamp_into(raw_view, probe_ts, mut out_ts, mut
+						out_vals)!
+					mut exp_cnt := 0
+					for i := 0; i < n; i++ {
+						if ts[i] >= probe_ts {
+							assert out_ts[exp_cnt] == ts[i]
+							assert math.f64_bits(out_vals[exp_cnt]) == math.f64_bits(vals[i])
+							exp_cnt++
+						}
+					}
+					assert got_t == exp_cnt
+					unsafe { dst.free() }
+				}
+			}
+		}
+		unsafe {
+			ts.free()
+			vals.free()
+			out_ts.free()
+			out_vals.free()
+		}
+	}
+}
+
+fn test_law_ac49_spool_v2_mixed_v1_replay_and_drop_oldest_oracle() {
+	mut rng := LcgRng{
+		state: u64(0x4949_5555)
+	}
+	mut bg := bctx.background()
+	defer {
+		bg.destroy()
+	}
+	bcfg := SpoolBlockConfig{
+		max_records:       4
+		max_block_samples: 16
+		max_block_bytes:   2048
+		max_total_bytes:   min_block_spool_bytes(4, 2048)!
+		canonical_unit:    units.unit_celsius()
+		quality_policy:    .good_only
+		loss_policy:       .drop_oldest
+		durability:        .memory_only
+		recovery:          .strict_fail
+		gorilla:           GorillaConfig{
+			restart_interval: 8
+			fallback_policy:  .auto_raw
+		}
+	}
+	mut sp := open_block_spool_memory(bcfg)!
+	defer {
+		sp.destroy()
+	}
+
+	// Track retained records as flat sequence array + per-record (start, count) offsets
+	mut flat_seqs := []u64{cap: 160}
+	mut rec_start := []int{cap: 32}
+	mut rec_cnt := []int{cap: 32}
+	mut rec_head := 0
+	defer {
+		unsafe {
+			flat_seqs.free()
+			rec_start.free()
+			rec_cnt.free()
+		}
+	}
+	mut next_seq := u64(1)
+	for step := 0; step < 16; step++ {
+		if step % 3 == 0 {
+			// Legacy v1 TSMP append
+			s := new_sample(1, 0, next_seq, law_ts(i64(1000 + step * 10), .manual),
+				units.new_quantity(20.0 + f64(step), units.unit_celsius())!, .good)!
+			_ = sp.append(s)!
+			rec_start << flat_seqs.len
+			rec_cnt << 1
+			flat_seqs << next_seq
+			next_seq++
+		} else {
+			// v2 TSMB Gorilla block append (3..8 samples)
+			cnt := 3 + rng.next_int(6)
+			mut blk := []Sample{cap: cnt}
+			rec_start << flat_seqs.len
+			rec_cnt << cnt
+			for j := 0; j < cnt; j++ {
+				s := new_sample(2, u32(j % 2), next_seq, law_ts(i64(1000 + step * 10 + j),
+					.system_utc), units.new_quantity(293.15 + f64(j), units.unit_kelvin())!,
+					.good)!
+				blk << s
+				flat_seqs << next_seq
+				next_seq++
+			}
+			_ = sp.append_block(blk)!
+			unsafe { blk.free() }
+		}
+		if rec_start.len - rec_head > 4 {
+			rec_head++
+		}
+		st_now := sp.stats()
+		assert st_now.retained == u64(rec_start.len - rec_head)
+		assert st_now.offered == st_now.appended + st_now.filtered_quality + st_now.dropped_newest +
+			st_now.rejected_full
+		assert st_now.appended == st_now.retained + st_now.acked_compacted + st_now.dropped_oldest
+	}
+
+	// Reopen from raw journal bytes and verify exact sample sequence parity across mixed v1 + v2!
+	mut raw := []u8{len: int(sp.size_bytes()), cap: int(sp.size_bytes())}
+	defer {
+		unsafe { raw.free() }
+	}
+	_ = sp.copy_raw_bytes_into(mut raw)!
+	mut sp2 := open_block_spool_memory_from_bytes(raw, bcfg)!
+	defer {
+		sp2.destroy()
+	}
+	mut cur := sp2.replay_unacked()!
+	defer {
+		cur.destroy()
+	}
+	for r_idx := rec_head; r_idx < rec_start.len; r_idx++ {
+		st_off := rec_start[r_idx]
+		cnt := rec_cnt[r_idx]
+		for k := 0; k < cnt; k++ {
+			item, has := cur.next(&bg, mut sp2)!
+			assert has && item.sample.seq == flat_seqs[st_off + k]
+		}
+	}
+	_, more := cur.next(&bg, mut sp2)!
+	assert !more
+}

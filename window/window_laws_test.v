@@ -1602,3 +1602,507 @@ fn test_law_ac46_swag_amortized_combine_bound() {
 		}
 	}
 }
+
+// --- AC-47 Differential Oracle (DabaLite[T] vs Swag[T] + linear fold + worst-case combine bound) ---
+
+fn test_law_ac47_daba_lite_oracle_and_worst_case_combine_bounds() {
+	mut rng := Prng{
+		s: 0x4b47_2026_1216_0047
+	}
+	caps := [1, 2, 3, 4, 5, 7, 16, 64]!
+	for cap in caps {
+		mut dl := new_daba_lite[LawMat2](DabaLiteConfig{ capacity: cap }, law_mat2_mul) or {
+			assert false
+			return
+		}
+		mut sw := new_swag[LawMat2](SwagConfig{ capacity: cap }, law_mat2_mul) or {
+			dl.destroy()
+			assert false
+			return
+		}
+		mut q := []LawMat2{cap: cap + 1}
+		for _ in 0 .. 400 {
+			op := rng.next() % 12
+			if op == 0 {
+				dl.clear()
+				sw.clear()
+				q.clear()
+			} else if op < 7 {
+				m := LawMat2{
+					a00: (rng.next() % 1000) + 1
+					a01: rng.next() % 1000
+					a10: rng.next() % 1000
+					a11: (rng.next() % 1000) + 1
+				}
+				if q.len >= cap {
+					if _ := dl.push(m) {
+						assert false
+					} else {
+						code := errors.code_of(err)
+						errors.destroy_error(err)
+						assert code == err_limit_exceeded
+					}
+				} else {
+					dl.push(m) or {
+						assert false
+						return
+					}
+					sw.push(m) or {
+						assert false
+						return
+					}
+					q << m
+				}
+			} else {
+				if q.len == 0 {
+					if _ := dl.pop() {
+						assert false
+					} else {
+						code := errors.code_of(err)
+						errors.destroy_error(err)
+						assert code == err_empty_window
+					}
+				} else {
+					gd := dl.pop() or {
+						assert false
+						return
+					}
+					gs := sw.pop() or {
+						assert false
+						return
+					}
+					assert gd == gs && gd == q[0]
+					for j := 1; j < q.len; j++ {
+						q[j - 1] = q[j]
+					}
+					q.pop()
+				}
+			}
+			assert dl.is_valid()
+			assert dl.len() == q.len && dl.len() == sw.len()
+			assert dl.is_empty() == (q.len == 0)
+			assert dl.is_full() == (q.len == cap)
+			if q.len > 0 {
+				mut exp := q[0]
+				for j := 1; j < q.len; j++ {
+					exp = law_mat2_mul(exp, q[j])
+				}
+				qd := dl.query() or {
+					assert false
+					return
+				}
+				qs := sw.query() or {
+					assert false
+					return
+				}
+				assert qd == exp && qd == qs
+			}
+		}
+		unsafe { q.free() }
+		sw.destroy()
+		dl.destroy()
+	}
+
+	// Deterministic worst-case combine bound per SINGLE op across W = 1, 2, 7, 64, 512:
+	// push <= 2 combines, pop <= 1 combine, query <= 2 combines on EVERY single operation!
+	widths := [1, 2, 7, 64, 512]!
+	for w in widths {
+		mut total_combines := u64(0)
+		mut dl := new_daba_lite[CountedMin](DabaLiteConfig{ capacity: w }, counted_min_combine) or {
+			assert false
+			return
+		}
+		for _ in 0 .. w {
+			c0 := total_combines
+			dl.push(CountedMin{
+				val:     i64(rng.next() % 100_000)
+				counter: &total_combines
+			}) or {
+				dl.destroy()
+				assert false
+				return
+			}
+			assert (total_combines - c0) <= 2
+			assert dl.is_valid()
+		}
+		for _ in 0 .. w * 3 + 25 {
+			c0 := total_combines
+			_ = dl.pop() or {
+				dl.destroy()
+				assert false
+				return
+			}
+			c1 := total_combines
+			assert (c1 - c0) <= 1
+			dl.push(CountedMin{
+				val:     i64(rng.next() % 100_000)
+				counter: &total_combines
+			}) or {
+				dl.destroy()
+				assert false
+				return
+			}
+			c2 := total_combines
+			assert (c2 - c1) <= 2
+			_ = dl.query() or {
+				dl.destroy()
+				assert false
+				return
+			}
+			c3 := total_combines
+			assert (c3 - c2) <= 2
+		}
+		dl.destroy()
+	}
+}
+
+// --- AC-48 Differential Oracle & Full B+-Tree/Spine Invariant Verifier for Fiba[T] ---
+
+struct FibaOracleItem {
+	ts  i64
+	seq u64
+	val LawMat2
+}
+
+fn fiba_oracle_insert(mut arr []FibaOracleItem, item FibaOracleItem) {
+	arr << item
+	mut i := arr.len - 1
+	for i > 0 {
+		prev := arr[i - 1]
+		if prev.ts > item.ts || (prev.ts == item.ts && prev.seq > item.seq) {
+			arr[i] = prev
+			i--
+		} else {
+			break
+		}
+	}
+	arr[i] = item
+}
+
+fn fiba_oracle_delete_at(mut arr []FibaOracleItem, idx int) {
+	for i := idx; i + 1 < arr.len; i++ {
+		arr[i] = arr[i + 1]
+	}
+	arr.pop()
+}
+
+fn (f &Fiba[LawMat2]) verify_subtree_invariants(u i32, lvl int, expected_parent i32, expected_slot int, mut collected []FibaOracleItem) LawMat2 {
+	if lvl == 0 {
+		n := f.l_n(u)
+		assert f.l_parent(u) == expected_parent
+		if expected_parent >= 0 {
+			assert f.l_pslot(u) == expected_slot
+			assert n >= fiba_min_keys && n <= fiba_max_keys
+		} else {
+			assert n >= 1 && n <= fiba_max_keys
+		}
+		mut acc := f.l_val(u, 0)
+		collected << FibaOracleItem{
+			ts:  f.l_ts(u, 0)
+			seq: f.l_seq(u, 0)
+			val: f.l_val(u, 0)
+		}
+		for i := 1; i < n; i++ {
+			assert fiba_key_less(f.l_ts(u, i - 1), f.l_seq(u, i - 1), f.l_ts(u, i), f.l_seq(u,
+				i))
+			v := f.l_val(u, i)
+			acc = law_mat2_mul(acc, v)
+			collected << FibaOracleItem{
+				ts:  f.l_ts(u, i)
+				seq: f.l_seq(u, i)
+				val: v
+			}
+		}
+		assert f.l_agg(u) == acc
+		return acc
+	}
+	m := f.i_n(u)
+	assert f.i_parent(u) == expected_parent
+	if expected_parent >= 0 {
+		assert f.i_pslot(u) == expected_slot
+		assert m >= fiba_min_keys && m <= fiba_max_keys
+	} else {
+		assert m >= 2 && m <= fiba_max_keys
+	}
+	child_lvl := lvl - 1
+	mut child_aggs := []LawMat2{len: m, cap: m}
+	defer {
+		unsafe { child_aggs.free() }
+	}
+	sub_start := collected.len
+	for j := 0; j < m; j++ {
+		c := f.i_child(u, j)
+		c_start := collected.len
+		child_aggs[j] = f.verify_subtree_invariants(c, child_lvl, u, j, mut collected)
+		if j > 0 {
+			assert f.i_sep_ts(u, j) == f.child_min_ts(c, child_lvl)
+			assert f.i_sep_seq(u, j) == f.child_min_seq(c, child_lvl)
+			assert f.i_sep_ts(u, j) == collected[c_start].ts
+			assert f.i_sep_seq(u, j) == collected[c_start].seq
+		}
+	}
+	// Verify cached extrema for all non-exempt nodes (only right-spine nodes defer max_ts,
+	// and only left-spine/root nodes defer sep_ts[0]).
+	if lvl < f.height && u != f.ls_id(lvl) {
+		assert f.i_sep_ts(u, 0) == collected[sub_start].ts
+		assert f.i_sep_seq(u, 0) == collected[sub_start].seq
+	}
+	if lvl < f.height && u != f.rs_id(lvl) {
+		assert f.i_max_ts(u) == collected[collected.len - 1].ts
+		assert f.i_max_seq(u) == collected[collected.len - 1].seq
+	}
+	mut full_acc := child_aggs[0]
+	for j := 1; j < m; j++ {
+		full_acc = law_mat2_mul(full_acc, child_aggs[j])
+	}
+	if lvl == f.height {
+		if m >= 3 {
+			assert f.has_root_mid
+			mut mid_acc := child_aggs[1]
+			for j := 2; j < m - 1; j++ {
+				mid_acc = law_mat2_mul(mid_acc, child_aggs[j])
+			}
+			assert f.root_mid == mid_acc
+		} else {
+			assert !f.has_root_mid
+		}
+	} else if u == f.ls_id(lvl) {
+		mut side := child_aggs[1]
+		for j := 2; j < m; j++ {
+			side = law_mat2_mul(side, child_aggs[j])
+		}
+		assert f.i_agg(u) == side
+	} else if u == f.rs_id(lvl) {
+		mut side := child_aggs[0]
+		for j := 1; j < m - 1; j++ {
+			side = law_mat2_mul(side, child_aggs[j])
+		}
+		assert f.i_agg(u) == side
+	} else {
+		assert f.i_agg(u) == full_acc
+	}
+	return full_acc
+}
+
+fn (f &Fiba[LawMat2]) verify_all_invariants(oracle []FibaOracleItem) {
+	assert f.is_valid()
+	assert f.len() == oracle.len
+	if oracle.len == 0 {
+		assert f.root_id == -1 && f.height == 0
+		return
+	}
+	// Verify left_spine and right_spine match root-to-edge paths
+	if f.height == 0 {
+		assert f.ls_id(0) == f.root_id && f.rs_id(0) == f.root_id
+	} else {
+		mut cl := f.root_id
+		mut cr := f.root_id
+		for lvl := f.height; lvl >= 1; lvl-- {
+			assert f.ls_id(lvl) == cl && f.rs_id(lvl) == cr
+			cl = f.i_child(cl, 0)
+			cr = f.i_child(cr, f.i_n(cr) - 1)
+		}
+		assert f.ls_id(0) == cl && f.rs_id(0) == cr
+	}
+	mut collected := []FibaOracleItem{cap: oracle.len + 1}
+	defer {
+		unsafe { collected.free() }
+	}
+	full_agg := f.verify_subtree_invariants(f.root_id, f.height, -1, 0, mut collected)
+	assert collected.len == oracle.len
+	for i := 0; i < oracle.len; i++ {
+		assert collected[i].ts == oracle[i].ts
+		assert collected[i].val == oracle[i].val
+	}
+	got_q := f.query() or {
+		assert false
+		return
+	}
+	assert got_q == full_agg
+}
+
+fn test_law_ac48_fiba_ooo_differential_oracle_and_structural_invariants() {
+	mut rng := Prng{
+		s: 0x4b48_2026_1216_0048
+	}
+	// Test 0%, 5%, 20%, and 50% OOO streams including deep height >= 3 splits,
+	// duplicate timestamps, evict_before, evict_timestamp, query_range, and full drain/refill!
+	ooo_rates := [0, 5, 20, 50]!
+	for rate in ooo_rates {
+		cap := 450
+		mut fb := new_fiba[LawMat2](FibaConfig{ capacity: cap }, law_mat2_mul) or {
+			assert false
+			return
+		}
+		mut oracle := []FibaOracleItem{cap: cap + 8}
+		mut seq := u64(1)
+		mut base_ts := i64(50_000)
+
+		// Phase 1: grow to multi-level height >= 2 (~420 entries) with OOO + duplicate timestamps
+		for step := 0; step < 650; step++ {
+			op := rng.next() % 10
+			if oracle.len < 420 && (op < 7 || oracle.len < 30) {
+				base_ts += 10
+				mut ts := base_ts
+				if rate > 0 && int(rng.next() % 100) < rate {
+					ts = base_ts - i64((rng.next() % 300) * 10)
+				} else if (rng.next() % 9) == 0 && oracle.len > 0 {
+					// Deliberate duplicate timestamp
+					ts = oracle[int(rng.next() % u64(oracle.len))].ts
+				}
+				m := LawMat2{
+					a00: (rng.next() % 97) + 1
+					a01: rng.next() % 97
+					a10: rng.next() % 97
+					a11: (rng.next() % 97) + 1
+				}
+				fb.insert(ts, m) or {
+					assert false
+					return
+				}
+				fiba_oracle_insert(mut oracle, FibaOracleItem{ ts: ts, seq: seq, val: m })
+				seq++
+			} else if op == 7 && oracle.len > 0 {
+				// pop_oldest
+				e := fb.pop_oldest() or {
+					assert false
+					return
+				}
+				assert e.ts_ns == oracle[0].ts && e.value == oracle[0].val
+				fiba_oracle_delete_at(mut oracle, 0)
+			} else if op == 8 && oracle.len > 0 {
+				// evict_timestamp on an existing timestamp (may have duplicates -> must remove earliest)
+				pick := int(rng.next() % u64(oracle.len))
+				target_ts := oracle[pick].ts
+				mut first_idx := 0
+				for first_idx < oracle.len && oracle[first_idx].ts != target_ts {
+					first_idx++
+				}
+				e := fb.evict_timestamp(target_ts) or {
+					assert false
+					return
+				}
+				assert e.ts_ns == target_ts && e.value == oracle[first_idx].val
+				fiba_oracle_delete_at(mut oracle, first_idx)
+			} else if oracle.len > 10 {
+				// evict_before small prefix
+				cut_idx := int(rng.next() % 5) + 1
+				cutoff := oracle[cut_idx].ts
+				ev := fb.evict_before(cutoff) or {
+					assert false
+					return
+				}
+				mut exp_ev := 0
+				for oracle.len > 0 && oracle[0].ts < cutoff {
+					fiba_oracle_delete_at(mut oracle, 0)
+					exp_ev++
+				}
+				assert ev == exp_ev
+			}
+
+			// Verify query() parity every step, full structural invariants periodically, and query_range
+			if oracle.len > 0 {
+				mut exp_q := oracle[0].val
+				for j := 1; j < oracle.len; j++ {
+					exp_q = law_mat2_mul(exp_q, oracle[j].val)
+				}
+				got_q := fb.query() or {
+					assert false
+					return
+				}
+				assert got_q == exp_q
+			}
+			if step % 37 == 0 {
+				fb.verify_all_invariants(oracle)
+				if oracle.len >= 4 {
+					lo_i := int(rng.next() % u64(oracle.len / 2))
+					hi_i := lo_i + 1 + int(rng.next() % u64(oracle.len - lo_i - 1))
+					s_ts := oracle[lo_i].ts
+					e_ts := oracle[hi_i].ts + 1
+					mut has_r := false
+					mut exp_r := LawMat2{}
+					for it in oracle {
+						if it.ts >= s_ts && it.ts < e_ts {
+							exp_r = if has_r { law_mat2_mul(exp_r, it.val) } else { it.val }
+							has_r = true
+						}
+					}
+					if has_r {
+						got_r := fb.query_range(s_ts, e_ts) or {
+							assert false
+							return
+						}
+						assert got_r == exp_r
+					}
+				}
+			}
+		}
+		fb.verify_all_invariants(oracle)
+		// Confirm multi-level height was genuinely exercised (>= 2 levels on 400+ items)
+		assert fb.height >= 2
+
+		// Phase 2: drain completely back down to empty using mixed oldest, newest, and random timestamp evictions
+		for oracle.len > 0 {
+			mode := rng.next() % 3
+			if mode == 0 {
+				e := fb.pop_oldest() or {
+					assert false
+					return
+				}
+				assert e.ts_ns == oracle[0].ts && e.value == oracle[0].val
+				fiba_oracle_delete_at(mut oracle, 0)
+			} else if mode == 1 {
+				// Evict newest timestamp (exercises right-spine steals/merges!)
+				target_ts := oracle[oracle.len - 1].ts
+				mut first_idx := 0
+				for first_idx < oracle.len && oracle[first_idx].ts != target_ts {
+					first_idx++
+				}
+				e := fb.evict_timestamp(target_ts) or {
+					assert false
+					return
+				}
+				assert e.ts_ns == target_ts && e.value == oracle[first_idx].val
+				fiba_oracle_delete_at(mut oracle, first_idx)
+			} else {
+				pick := int(rng.next() % u64(oracle.len))
+				target_ts := oracle[pick].ts
+				mut first_idx := 0
+				for first_idx < oracle.len && oracle[first_idx].ts != target_ts {
+					first_idx++
+				}
+				e := fb.evict_timestamp(target_ts) or {
+					assert false
+					return
+				}
+				assert e.ts_ns == target_ts && e.value == oracle[first_idx].val
+				fiba_oracle_delete_at(mut oracle, first_idx)
+			}
+			if oracle.len % 41 == 0 {
+				fb.verify_all_invariants(oracle)
+			}
+		}
+		fb.verify_all_invariants(oracle)
+
+		// Phase 3: refill after full drain to verify free-list node reuse
+		for i := 0; i < 64; i++ {
+			m := LawMat2{
+				a00: u64(i + 1)
+				a01: 1
+				a10: 2
+				a11: 3
+			}
+			ts := i64(1000 + (63 - i) * 5)
+			fb.insert(ts, m) or {
+				assert false
+				return
+			}
+			fiba_oracle_insert(mut oracle, FibaOracleItem{ ts: ts, seq: seq, val: m })
+			seq++
+		}
+		fb.verify_all_invariants(oracle)
+
+		unsafe { oracle.free() }
+		fb.destroy()
+	}
+}

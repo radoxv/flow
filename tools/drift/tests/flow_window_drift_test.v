@@ -34,6 +34,20 @@ fn drift_max_i64(a i64, b i64) i64 {
 	return if a >= b { a } else { b }
 }
 
+struct DriftCountedMin {
+	val     i64
+	counter &u64 = unsafe { nil }
+}
+
+fn drift_counted_min(l DriftCountedMin, r DriftCountedMin) DriftCountedMin {
+	if l.counter != unsafe { nil } {
+		unsafe {
+			*l.counter = *l.counter + 1
+		}
+	}
+	return if l.val <= r.val { l } else { r }
+}
+
 fn w_when_i64_list(ctx &drift_v.DriftContext, case_id string, key string) ![]i64 {
 	raw := ctx.when_any(case_id, key)!
 	arr := raw.as_array()
@@ -604,6 +618,242 @@ fn run_window_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			p1 := s.pop()!
 			bool_sec = len_ok && p0 == 10 && p1 == 20 && s.is_empty()
 		}
+		'daba_lite_noncommutative_fifo' {
+			cap := int(ctx.when_int(case_id, 'int_limit')!)
+			mut dm := window.new_daba_lite[DriftMat2](window.DabaLiteConfig{ capacity: cap },
+				drift_mat2_mul)!
+			defer {
+				dm.destroy()
+			}
+			m_a := DriftMat2{
+				a00: 1
+				a01: 2
+				a10: 0
+				a11: 1
+			}
+			m_b := DriftMat2{
+				a00: 1
+				a01: 0
+				a10: 3
+				a11: 1
+			}
+			m_c := DriftMat2{
+				a00: 2
+				a01: 1
+				a10: 1
+				a11: 3
+			}
+			m_d := DriftMat2{
+				a00: 4
+				a01: 5
+				a10: 2
+				a11: 1
+			}
+			dm.push(m_a)!
+			dm.push(m_b)!
+			dm.push(m_c)!
+			popped := dm.pop()!
+			dm.push(m_d)!
+			q := dm.query()!
+			exp := drift_mat2_mul(drift_mat2_mul(m_b, m_c), m_d)
+			rev := drift_mat2_mul(m_d, drift_mat2_mul(m_b, m_c))
+			bool_out = popped == m_a && q == exp && exp != rev
+			int_out = i64(q.a00)
+			items_out = []json2.Any{cap: 4}
+			items_out << json2.Any(i64(q.a00))
+			items_out << json2.Any(i64(q.a01))
+			items_out << json2.Any(i64(q.a10))
+			items_out << json2.Any(i64(q.a11))
+
+			// Verify worst-case O(1) single-op combine bounds across W = 64
+			mut calls := u64(0)
+			mut dc := window.new_daba_lite[DriftCountedMin](window.DabaLiteConfig{ capacity: 64 },
+				drift_counted_min)!
+			defer {
+				dc.destroy()
+			}
+			mut max_pop := u64(0)
+			mut max_push := u64(0)
+			mut max_q := u64(0)
+			for i := 0; i < 64; i++ {
+				dc.push(DriftCountedMin{ val: i64(100 - i), counter: &calls })!
+			}
+			for i := 0; i < 160; i++ {
+				c0 := calls
+				_ = dc.pop()!
+				c1 := calls
+				if c1 - c0 > max_pop {
+					max_pop = c1 - c0
+				}
+				dc.push(DriftCountedMin{ val: i64(i * 3 % 97), counter: &calls })!
+				c2 := calls
+				if c2 - c1 > max_push {
+					max_push = c2 - c1
+				}
+				_ = dc.query()!
+				c3 := calls
+				if c3 - c2 > max_q {
+					max_q = c3 - c2
+				}
+			}
+			int_sec = i64(max_pop)
+			int_tert = i64(max_push)
+			dc.clear()
+			bool_sec = max_pop <= 1 && max_push <= 2 && max_q <= 2 && dc.is_empty()
+		}
+		'daba_lite_fail_closed_bounds' {
+			cap := int(ctx.when_int(case_id, 'int_limit')!)
+			if mut d0 := window.new_daba_lite[i64](window.DabaLiteConfig{ capacity: 0 },
+				drift_min_i64)
+			{
+				d0.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			mut z := window.DabaLite[i64]{}
+			if _ := z.push(1) {
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			mut d := window.new_daba_lite[i64](window.DabaLiteConfig{ capacity: cap }, drift_min_i64)!
+			defer {
+				d.destroy()
+			}
+			mut empty_pop_ok := false
+			if _ := d.query() {
+			} else {
+				int_tert = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			if _ := d.pop() {
+			} else {
+				empty_pop_ok = errors.code_of(err) == window.err_empty_window
+				errors.destroy_error(err)
+			}
+			bool_out = empty_pop_ok
+			d.push(10)!
+			d.push(20)!
+			if _ := d.push(30) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			q_val := d.query()!
+			len_ok := d.len() == cap && q_val == 10
+			p0 := d.pop()!
+			p1 := d.pop()!
+			bool_sec = len_ok && p0 == 10 && p1 == 20 && d.is_empty()
+		}
+		'fiba_ooo_noncommutative' {
+			cap := int(ctx.when_int(case_id, 'int_limit')!)
+			mut fb := window.new_fiba[DriftMat2](window.FibaConfig{ capacity: cap }, drift_mat2_mul)!
+			defer {
+				fb.destroy()
+			}
+			m_a := DriftMat2{
+				a00: 1
+				a01: 2
+				a10: 0
+				a11: 1
+			}
+			m_b := DriftMat2{
+				a00: 1
+				a01: 0
+				a10: 3
+				a11: 1
+			}
+			m_c := DriftMat2{
+				a00: 2
+				a01: 1
+				a10: 1
+				a11: 3
+			}
+			m_d := DriftMat2{
+				a00: 4
+				a01: 5
+				a10: 2
+				a11: 1
+			}
+			// Out-of-order inserts with duplicate ts=200: sorted order is (100,A),(200,B),(200,D),(300,C)
+			fb.insert(300, m_c)!
+			fb.insert(100, m_a)!
+			fb.insert(200, m_b)!
+			fb.insert(200, m_d)!
+			q_all := fb.query()!
+			exp_all := drift_mat2_mul(drift_mat2_mul(drift_mat2_mul(m_a, m_b), m_d), m_c)
+			qr := fb.query_range(200, 300)!
+			exp_bd := drift_mat2_mul(m_b, m_d)
+			rev_db := drift_mat2_mul(m_d, m_b)
+			items_out = []json2.Any{cap: 4}
+			items_out << json2.Any(i64(qr.a00))
+			items_out << json2.Any(i64(qr.a01))
+			items_out << json2.Any(i64(qr.a10))
+			items_out << json2.Any(i64(qr.a11))
+
+			ev_dup := fb.evict_timestamp(200)!
+			ev_cnt := fb.evict_before(200)!
+			int_out = i64(ev_cnt)
+			int_sec = i64(fb.len())
+			oldest := fb.peek_oldest()!
+			int_tert = oldest.ts_ns
+			q_rem := fb.query()!
+			bool_out = q_all == exp_all && qr == exp_bd && exp_bd != rev_db && ev_dup.value == m_b
+			bool_sec = q_rem == drift_mat2_mul(m_d, m_c) && oldest.value == m_d
+		}
+		'fiba_fail_closed_bounds' {
+			cap := int(ctx.when_int(case_id, 'int_limit')!)
+			if mut f0 := window.new_fiba[i64](window.FibaConfig{ capacity: 0 }, drift_min_i64) {
+				f0.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			mut z := window.Fiba[i64]{}
+			if _ := z.insert(1, 1) {
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			mut fb := window.new_fiba[i64](window.FibaConfig{ capacity: cap }, drift_min_i64)!
+			defer {
+				fb.destroy()
+			}
+			if _ := fb.query() {
+			} else {
+				int_tert = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			fb.insert(20, 10)!
+			fb.insert(10, 20)!
+			mut bad_range_ok := false
+			if _ := fb.query_range(20, 20) {
+			} else {
+				bad_range_ok = errors.code_of(err) == window.err_invalid_input
+				errors.destroy_error(err)
+			}
+			mut miss_ev_ok := false
+			if _ := fb.evict_timestamp(999) {
+			} else {
+				miss_ev_ok = errors.code_of(err) == window.err_invalid_input
+				errors.destroy_error(err)
+			}
+			bool_out = bad_range_ok && miss_ev_ok
+			if _ := fb.insert(30, 5) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			p0 := fb.pop_oldest()!
+			p1 := fb.pop_oldest()!
+			bool_sec = p0.ts_ns == 10 && p0.value == 20 && p1.ts_ns == 20 && p1.value == 10
+				&& fb.is_empty()
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -659,6 +909,10 @@ fn test_flow_window_contract() ! {
 		'watermark-tree-extreme-bounds-and-idle-churn',
 		'swag-noncommutative-fifo-and-transfer',
 		'swag-bounds-empty-full-and-uninit-rejected',
+		'daba-lite-noncommutative-fifo-and-worst-case-bounds',
+		'daba-lite-bounds-empty-full-and-uninit-rejected',
+		'fiba-out-of-order-noncommutative-eviction-and-range',
+		'fiba-bounds-empty-full-missing-and-uninit-rejected',
 	]
 	defer {
 		unsafe { cases.free() }
