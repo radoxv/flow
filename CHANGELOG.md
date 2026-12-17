@@ -2,8 +2,7 @@
 
 User-visible changes, newest release first.
 
-## [Unreleased]
-
+## 0.3.1
 - `flow.telemetry`: harden `TSGB` v2 Gorilla inspection, segment decoding, and
   index/timestamp seek against CRC-valid tampered headers, restart directories,
   and skipped-segment inversions (validate header timestamp bounds, `.raw`
