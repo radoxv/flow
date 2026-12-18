@@ -130,3 +130,7 @@ Initial open-source release under the MIT License.
   TSan, `vlint` schema v2 policy with 68/68 rules enabled, and 3 owner-approved
   DRIFT behaviour contracts / 30 verified cases with 173/173 contract mutants
   killed).
+
+## [Unreleased]
+
+- **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage).
