@@ -931,6 +931,18 @@ pub fn inspect_gorilla_block(raw []u8) !GorillaBlockHeader {
 }
 
 fn decode_gorilla_segment(raw []u8, hdr GorillaBlockHeader, seg_idx int, skip_in_seg int, mut out_ts []i64, mut out_vals []f64, out_base int) !int {
+	return scan_gorilla_segment(raw, hdr, seg_idx, GorillaSegmentScan{
+		skip: skip_in_seg
+	}, mut out_ts, mut out_vals, out_base)
+}
+
+struct GorillaSegmentScan {
+	skip       int
+	min_ts_ns  i64 = min_i64
+	count_only bool
+}
+
+fn scan_gorilla_segment(raw []u8, hdr GorillaBlockHeader, seg_idx int, scan GorillaSegmentScan, mut out_ts []i64, mut out_vals []f64, out_base int) !int {
 	dir_bytes := hdr.restart_count * gorilla_restart_entry_bytes
 	stream_base := gorilla_header_bytes + dir_bytes
 	stream_len := u64(hdr.payload_bytes - dir_bytes)
@@ -971,9 +983,11 @@ fn decode_gorilla_segment(raw []u8, hdr GorillaBlockHeader, seg_idx int, skip_in
 	mut br := new_gorilla_bit_reader(raw, abs_off + 8, abs_off + 8 + bit_bytes, seg_bit_len)
 
 	mut written := 0
-	if skip_in_seg == 0 {
-		out_ts[out_base] = ts0
-		out_vals[out_base] = math.f64_from_bits(v0_bits)
+	if scan.skip == 0 && ts0 >= scan.min_ts_ns {
+		if !scan.count_only {
+			out_ts[out_base] = ts0
+			out_vals[out_base] = math.f64_from_bits(v0_bits)
+		}
 		written = 1
 	}
 
@@ -1096,9 +1110,11 @@ fn decode_gorilla_segment(raw []u8, hdr GorillaBlockHeader, seg_idx int, skip_in
 		}
 		prev_bits = cur_bits
 
-		if j >= skip_in_seg {
-			out_ts[out_base + written] = cur_ts
-			out_vals[out_base + written] = math.f64_from_bits(cur_bits)
+		if j >= scan.skip && cur_ts >= scan.min_ts_ns {
+			if !scan.count_only {
+				out_ts[out_base + written] = cur_ts
+				out_vals[out_base + written] = math.f64_from_bits(cur_bits)
+			}
 			written++
 		}
 	}
@@ -1310,6 +1326,15 @@ pub fn seek_gorilla_timestamp_into(raw []u8, min_ts_ns i64, mut out_ts []i64, mu
 		return matched
 	}
 
+	count_matches := GorillaSegmentScan{
+		min_ts_ns:  min_ts_ns
+		count_only: true
+	}
+	write_matches := GorillaSegmentScan{
+		min_ts_ns: min_ts_ns
+	}
+	mut empty_ts := []i64{}
+	mut empty_vals := []f64{}
 	if hdr.monotonic_ts {
 		verify_gorilla_segments(raw, hdr)!
 		if min_ts_ns > hdr.last_ts_ns {
@@ -1331,38 +1356,19 @@ pub fn seek_gorilla_timestamp_into(raw []u8, min_ts_ns i64, mut out_ts []i64, mu
 			}
 		}
 		start_seg := if lo > 0 { lo - 1 } else { 0 }
-		// Decode start_seg into temporary scratch to filter prefix < min_ts_ns, then remaining segments directly.
-		mut seg_ts_buf := []i64{len: hdr.restart_interval, cap: hdr.restart_interval}
-		mut seg_val_buf := []f64{len: hdr.restart_interval, cap: hdr.restart_interval}
-		defer {
-			unsafe {
-				seg_ts_buf.free()
-				seg_val_buf.free()
-			}
-		}
-		w0 := decode_gorilla_segment(raw, hdr, start_seg, 0, mut seg_ts_buf, mut seg_val_buf,
-			0)!
-		mut first_match := w0
-		for i := 0; i < w0; i++ {
-			if seg_ts_buf[i] >= min_ts_ns {
-				first_match = i
-				break
-			}
-		}
-		rem_after_seg := hdr.count - (start_seg * hdr.restart_interval + w0)
-		total_matches := (w0 - first_match) + rem_after_seg
+		first_matches := scan_gorilla_segment(raw, hdr, start_seg, count_matches, mut
+			empty_ts, mut empty_vals, 0)!
+		next_start := (start_seg + 1) * hdr.restart_interval
+		rem_after_seg := if next_start < hdr.count { hdr.count - next_start } else { 0 }
+		total_matches := first_matches + rem_after_seg
 		if total_matches == 0 {
 			return 0
 		}
 		if out_ts.len < total_matches || out_vals.len < total_matches {
 			return errors.new_literal(err_invalid_input, .invalid_input, 'destination slices too small for gorilla timestamp seek')
 		}
-		mut written := 0
-		for i := first_match; i < w0; i++ {
-			out_ts[written] = seg_ts_buf[i]
-			out_vals[written] = seg_val_buf[i]
-			written++
-		}
+		mut written := scan_gorilla_segment(raw, hdr, start_seg, write_matches, mut out_ts, mut
+			out_vals, 0)!
 		for r := start_seg + 1; r < hdr.restart_count; r++ {
 			w := decode_gorilla_segment(raw, hdr, r, 0, mut out_ts, mut out_vals, written)!
 			written += w
@@ -1370,21 +1376,11 @@ pub fn seek_gorilla_timestamp_into(raw []u8, min_ts_ns i64, mut out_ts []i64, mu
 		return written
 	}
 
-	// Non-monotonic fallback: decode full block and filter atomically.
-	mut all_ts := []i64{len: hdr.count, cap: hdr.count}
-	mut all_vals := []f64{len: hdr.count, cap: hdr.count}
-	defer {
-		unsafe {
-			all_ts.free()
-			all_vals.free()
-		}
-	}
-	_ = decode_gorilla_block_into(raw, mut all_ts, mut all_vals)!
+	// Validate the full block and count matches before writing any output.
 	mut total_matches := 0
-	for i := 0; i < hdr.count; i++ {
-		if all_ts[i] >= min_ts_ns {
-			total_matches++
-		}
+	for r := 0; r < hdr.restart_count; r++ {
+		total_matches += scan_gorilla_segment(raw, hdr, r, count_matches, mut empty_ts, mut
+			empty_vals, 0)!
 	}
 	if total_matches == 0 {
 		return 0
@@ -1393,12 +1389,9 @@ pub fn seek_gorilla_timestamp_into(raw []u8, min_ts_ns i64, mut out_ts []i64, mu
 		return errors.new_literal(err_invalid_input, .invalid_input, 'destination slices too small for gorilla timestamp seek')
 	}
 	mut matched := 0
-	for i := 0; i < hdr.count; i++ {
-		if all_ts[i] >= min_ts_ns {
-			out_ts[matched] = all_ts[i]
-			out_vals[matched] = all_vals[i]
-			matched++
-		}
+	for r := 0; r < hdr.restart_count; r++ {
+		matched += scan_gorilla_segment(raw, hdr, r, write_matches, mut out_ts, mut out_vals,
+			matched)!
 	}
 	return matched
 }
