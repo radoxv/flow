@@ -4,6 +4,8 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+- Add a fail-closed Linux CI gate requiring 50% line coverage per executable library source file.
+
 ## 0.3.2
 
 - Remove Gorilla timestamp seek staging allocations while preserving error atomicity; update vlint, DRIFT, and shared workflows.
