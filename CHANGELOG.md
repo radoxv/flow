@@ -2,6 +2,15 @@
 
 User-visible changes, newest release first.
 
+## [Unreleased]
+
+## 0.3.2
+
+- Remove Gorilla timestamp seek staging allocations while preserving error atomicity; update vlint, DRIFT, and shared workflows.
+
+- **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
+- **CI (`v_deps`):** sync pinned dependency refs to v0.2.3 (storage).
+
 ## 0.3.1
 - `flow.telemetry`: harden `TSGB` v2 Gorilla inspection, segment decoding, and
   index/timestamp seek against CRC-valid tampered headers, restart directories,
@@ -130,10 +139,3 @@ Initial open-source release under the MIT License.
   TSan, `vlint` schema v2 policy with 68/68 rules enabled, and 3 owner-approved
   DRIFT behaviour contracts / 30 verified cases with 173/173 contract mutants
   killed).
-
-## [Unreleased]
-
-- Remove Gorilla timestamp seek staging allocations while preserving error atomicity; update vlint, DRIFT, and shared workflows.
-
-- **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
-- **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage).
